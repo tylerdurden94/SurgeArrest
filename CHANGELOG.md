@@ -1,6 +1,6 @@
 # Release history
 
-## Unreleased
+## v0.1.1 beta — 2026-11-28
 
 - Serialize strip writes and send each fetched power command once. Wait for
   an authenticated acknowledgement before requesting state, with a bounded

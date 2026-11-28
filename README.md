@@ -65,13 +65,14 @@ modification to the surge protector is needed. Keep its normal load ratings.
 
 ## Downloads and installation
 
-Get the **[v0.1.0 beta release](https://github.com/tylerdurden94/SurgeArrest/releases/tag/v0.1.0)**.
+Get the **[v0.1.1 beta release](https://github.com/tylerdurden94/SurgeArrest/releases/tag/v0.1.1)**.
 The beginner guide covers source download, the prebuilt firmware, USB
 configuration, driver installation, discovery, and Alexa linking. Advanced
 users can build the firmware and package the driver themselves.
-The default branch contains newer firmware and driver source with on-demand
-reads and revised command timing. To use those changes, build the firmware
-and package the driver from source. The v0.1.0 downloads predate these changes.
+Existing standalone v0.1.0 installations can use the
+[settings-preserving firmware upgrade](docs/BEGINNER_GUIDE.md#upgrade-from-v010).
+The shared channel serves the v0.1.0 driver. The v0.1.1 Edge ZIP is available
+for advanced installations that want the new explicit Refresh behavior.
 
 This is a **beta**. The APC protocol and driver behavior were exercised on the
 reference strip in the original integration, including a WAN-blocked control

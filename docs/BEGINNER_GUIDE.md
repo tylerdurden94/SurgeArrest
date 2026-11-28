@@ -2,8 +2,24 @@
 
 This guide uses a dedicated classic ESP32 USB development board. You do not
 need to open the surge protector, solder, or leave a computer running.
-The first release is a beta: allow time for setup and read the
+This is a beta. Allow time for setup and read the
 [validation limits](VALIDATION.md) before starting.
+
+## Upgrade from v0.1.0
+
+For an existing board running the official standalone v0.1.0 image, download
+**SurgeArrest-esp32-app-v0.1.1.bin** from the
+[v0.1.1 release](https://github.com/tylerdurden94/SurgeArrest/releases/tag/v0.1.1).
+Use the esptool installation and USB port you used for original setup.
+
+```powershell
+.venv\Scripts\python -m esptool --chip esp32 --port COM6 --baud 460800 write_flash 0x10000 SurgeArrest-esp32-app-v0.1.1.bin
+```
+
+Replace `COM6` with that board's port. This writes only the firmware application
+and preserves Wi-Fi and strip settings. Skip the erase command and start using
+the bridge again after it reboots. For a fresh dedicated board, follow the
+full installation below.
 
 ## 1. Check the strip and network
 
@@ -20,8 +36,8 @@ Do not set up internet port forwarding.
 
 ## 2. Download and extract the project
 
-1. Open the [beta release](https://github.com/tylerdurden94/SurgeArrest/releases/tag/v0.1.0).
-2. Download **Source code (zip)** and **SurgeArrest-esp32-v0.1.0.bin**.
+1. Open the [beta release](https://github.com/tylerdurden94/SurgeArrest/releases/tag/v0.1.1).
+2. Download **Source code (zip)** and **SurgeArrest-esp32-v0.1.1.bin**.
 3. Extract the ZIP into a folder you can find, such as `Downloads/SurgeArrest`.
 4. Open that extracted folder. You should see `README.md`, `requirements.txt`,
    `tools`, `esp_bridge`, and `edge_driver`.
@@ -71,7 +87,7 @@ port and run these two commands:
 
 ```powershell
 .venv\Scripts\python -m esptool --chip esp32 --port COM6 erase_flash
-.venv\Scripts\python -m esptool --chip esp32 --port COM6 --baud 460800 write_flash 0x0 SurgeArrest-esp32-v0.1.0.bin
+.venv\Scripts\python -m esptool --chip esp32 --port COM6 --baud 460800 write_flash 0x0 SurgeArrest-esp32-v0.1.1.bin
 ```
 
 The download is a **merged full image** and goes at **0x0**. A separately built

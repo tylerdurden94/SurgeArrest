@@ -4,6 +4,8 @@ Install **APC SurgeArrest ESP Bridge** from the shared
 **[TylerDurden94’s Edge Drivers](https://bestow-regional.api.smartthings.com/invite/oDM8Q4Bkgp2L)** channel.
 Users do not need the SmartThings CLI or a custom capability namespace.
 This driver uses standard switch and refresh capabilities.
+The channel currently serves the v0.1.0 driver. The explicit Refresh behavior
+below applies to the v0.1.1 firmware and the Edge package from the same release.
 
 ## Devices and controls
 
