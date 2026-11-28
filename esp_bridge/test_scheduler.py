@@ -10,7 +10,7 @@ PROJECT = Path(__file__).resolve().parent
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--zig', required=True, type=Path)
+    parser.add_argument('--zig', type=Path)
     parser.add_argument('--cxx', default='g++')
     args = parser.parse_args()
     source = (PROJECT / 'src/apc_lan.cpp').read_text()
