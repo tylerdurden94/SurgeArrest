@@ -168,7 +168,9 @@ local function endpoint_for(driver, device)
   return endpoints[device.device_network_id]
 end
 
-local function refresh(driver, device)
+-- Read the ESP32's cache only. Scheduled checks and command follow-ups must never
+-- turn into recurring state requests to the strip.
+local function read_cached(driver, device)
   local parent, property
   if is_parent(device) then
     parent = device
@@ -214,6 +216,26 @@ local function refresh(driver, device)
   end
 end
 
+local function refresh(driver, device)
+  local parent, property
+  if is_parent(device) then parent = device
+  else parent, property = child_context(device) end
+  if not parent then return end
+  local endpoint = endpoint_for(driver, parent)
+  local token = parent.preferences.apcToken
+  if not endpoint or type(token) ~= "string" or #token < 24 then return end
+  local path = "/v1/apc/refresh"
+  if property then path = path .. "?property=" .. property end
+  local result, err = request(endpoint.ip, endpoint.port, path, "POST", token)
+  if not result then
+    log.warn("APC explicit refresh unavailable: " .. tostring(err))
+    return
+  end
+  for _, delay in ipairs({2, 9, 18, 46}) do
+    driver:call_with_delay(delay, function() read_cached(driver, parent) end)
+  end
+end
+
 local function set_switch(driver, device, command, value)
   local parent, property
   if is_parent(device) then
@@ -247,10 +269,10 @@ local function set_switch(driver, device, command, value)
       end
       return
     end
-    -- Queued/sent is not physical state. Only the ESP's observed values emit
+    -- Queued/sent is not physical state. Only the ESP32's observed values emit
     -- switch events; check again after its bounded delivery/confirmation cycle.
-    for _, delay in ipairs({2, 9, 18, 25}) do
-      driver:call_with_delay(delay, function() refresh(driver, parent) end)
+    for _, delay in ipairs({2, 9, 18, 25, 46}) do
+      driver:call_with_delay(delay, function() read_cached(driver, parent) end)
     end
   end
   deliver(1)
@@ -266,7 +288,7 @@ local driver = Driver("APC SurgeArrest ESP Bridge", {
         pending_creates[device.device_network_id] = nil
       end
       if is_parent(device) then create_children(self, device) end
-      self:call_with_delay(2, function() refresh(self, device) end)
+      self:call_with_delay(2, function() read_cached(self, device) end)
     end,
     init = function(self, device)
       if is_parent(device) then
@@ -275,10 +297,10 @@ local driver = Driver("APC SurgeArrest ESP Bridge", {
         end
         self:call_with_delay(5, function() create_children(self, device) end)
       end
-      self:call_with_delay(2, function() refresh(self, device) end)
+      self:call_with_delay(2, function() read_cached(self, device) end)
     end,
     infoChanged = function(self, device)
-      self:call_with_delay(2, function() refresh(self, device) end)
+      self:call_with_delay(2, function() read_cached(self, device) end)
     end
   },
   capability_handlers = {
@@ -298,7 +320,7 @@ local driver = Driver("APC SurgeArrest ESP Bridge", {
 
 driver:call_on_schedule(60, function()
   for _, device in ipairs(driver:get_devices()) do
-    if is_parent(device) then refresh(driver, device) end
+    if is_parent(device) then read_cached(driver, device) end
   end
 end)
 driver:call_on_schedule(300, function() find_bridges(driver, false) end)

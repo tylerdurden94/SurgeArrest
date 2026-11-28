@@ -5,11 +5,33 @@
 #include <WiFi.h>
 #include <cJSON.h>
 #include <esp_timer.h>
+#include <esp_attr.h>
+#include <esp_system.h>
 #include <mbedtls/aes.h>
 #include <mbedtls/base64.h>
 #include <mbedtls/md.h>
 
 namespace {
+constexpr uint32_t kTraceMagic = 0x41504332;
+// Separate RTC memory: no NVS/settings changes or flash writes. A captured first
+// incident survives supported warm resets, not a power interruption/brownout.
+struct RetainedTrace {
+  uint32_t magic;
+  uint32_t checksum;
+  ApcTraceSnapshot trace;
+};
+RTC_NOINIT_ATTR RetainedTrace retainedTrace;
+
+const char* traceKind(uint8_t kind) {
+  static const char* const names[] = {"unknown", "boot", "register_start", "register_end",
+    "key_exchange", "command_fetch", "write_sent", "read_sent", "observation",
+    "callback_error", "read_rejected", "refresh", "retry_session", "watchdog_session",
+    "queued", "unconfirmed", "pause", "resume", "cancelled", "loop_delay", "stall",
+    "authenticated", "ignored", "callback_rejected", "network_state", "write_ack"};
+  static_assert(sizeof(names) / sizeof(names[0]) == ApcDiagnostics::WriteAck + 1,
+                "Every diagnostic event needs a name");
+  return kind < sizeof(names) / sizeof(names[0]) ? names[kind] : "unknown";
+}
 constexpr char kNames[][16] = {
     "outlet1", "outlet2", "outlet3", "usb_charger1", "usb_charger2", "led"};
 
@@ -50,6 +72,16 @@ String jsonString(const String& value) {
 }  // namespace
 
 void ApcLan::begin() {
+  const uint32_t resetReason = esp_reset_reason();
+  freeHeapSample_ = ESP.getFreeHeap();
+  lastHeapSampleMs_ = millis();
+  diagnostics_.begin(esp_random(), resetReason, millis(), freeHeapSample_);
+  incidentAvailable_ = resetReason != ESP_RST_POWERON && resetReason != ESP_RST_BROWNOUT &&
+    retainedTrace.magic == kTraceMagic &&
+    retainedTrace.trace.count <= ApcTraceSnapshot::kCapacity &&
+    retainedTrace.trace.head < ApcTraceSnapshot::kCapacity &&
+    retainedTrace.checksum == apcTraceChecksum(retainedTrace.trace);
+  if (!incidentAvailable_) retainedTrace.magic = 0;
   Preferences prefs;
   if (!prefs.begin("apcbridge", true)) return;
   stripIp_ = prefs.getString("stripip", "");
@@ -101,6 +133,8 @@ bool ApcLan::authorized(WebServer& server) const {
 
 void ApcLan::clearSession() {
   sessionReady_ = false;
+  sessionHasTraffic_ = false;
+  continuationPending_ = false;
   sequence_ = 1;
   memset(appSignKey_, 0, sizeof(appSignKey_));
   memset(appCryptoKey_, 0, sizeof(appCryptoKey_));
@@ -132,6 +166,11 @@ void ApcLan::derive(uint8_t suffix, bool appDirection, uint8_t output[32]) const
 }
 
 void ApcLan::handleKeyExchange(WebServer& server) {
+  if (pause_.active()) {
+    if (fromStrip(server)) diagnostics_.record(ApcDiagnostics::CallbackRejected, millis(), -1, 0, 503);
+    server.send(503, "application/json", "{}");
+    return;
+  }
   if (!fromStrip(server) || server.arg("plain").length() > 512) {
     server.send(403, "application/json", "{}");
     return;
@@ -145,6 +184,7 @@ void ApcLan::handleKeyExchange(WebServer& server) {
       !cJSON_IsString(rnd) || !cJSON_IsNumber(timestamp) ||
       strlen(rnd->valuestring) != 16 || timestamp->valuedouble < 0) {
     cJSON_Delete(root);
+    diagnostics_.record(ApcDiagnostics::CallbackError, millis(), -1, 0, 400);
     server.send(400, "application/json", "{}");
     return;
   }
@@ -169,9 +209,10 @@ void ApcLan::handleKeyExchange(WebServer& server) {
   freshRegistration_ = false;
   lastCallbackMs_ = millis();
   ++keyExchanges_;
-  // A new session invalidates outstanding read IDs, not the owner's target.
-  for (int i = 0; i < 6; ++i) reads_[i] = Read();
-  refreshStates();
+  diagnostics_.keyExchange(millis());
+  // Continue only existing bounded requests. An idle re-key is not a reason
+  // to poll every outlet, and must not extend a request's deadline.
+  for (int i = 0; i < 6; ++i) reads_[i].sessionChanged();
   Serial.printf("APC session established (%u)\n", keyExchanges_);
   server.send(200, "application/json", "{\"random_2\":" + jsonString(random2_) +
               ",\"time_2\":" + time2_ + "}");
@@ -200,23 +241,24 @@ bool ApcLan::encryptAndSign(const String& plain, String& enc, String& sign) {
 }
 
 void ApcLan::handleCommands(WebServer& server) {
+  if (pause_.active()) {
+    if (fromStrip(server)) diagnostics_.record(ApcDiagnostics::CallbackRejected, millis(), -1, 0, 503);
+    server.send(503, "application/json", "{}");
+    return;
+  }
   if (!fromStrip(server) || !sessionReady_) {
+    if (fromStrip(server)) diagnostics_.record(ApcDiagnostics::CallbackRejected, millis(), -1, 0, 403);
     server.send(403, "application/json", "{}");
     return;
   }
   const uint32_t now = millis();
-  int write = -1, read = -1;
-  for (int i = 0; i < 6; ++i) {
-    // Only expire an already queued write here. Recovery/retry transitions
-    // belong to tick(), which re-keys before the next delivery attempt.
-    if (deliveries_[i].phase == ApcDelivery::Queued) deliveries_[i].tick(now);
-    if (deliveries_[i].phase == ApcDelivery::Queued &&
-        (write < 0 || deliveries_[i].id < deliveries_[write].id)) write = i;
-  }
-  if (write < 0) {
-    for (int i = 0; i < 6; ++i)
-      if (reads_[i].queued) { read = i; break; }
-  }
+  diagnostics_.fetch(now);
+  continuationPending_ = false;
+  sessionHasTraffic_ = true;
+  bool isWrite;
+  const int operation = nextOperation(now, isWrite);
+  const int write = isWrite ? operation : -1;
+  const int read = isWrite ? -1 : operation;
   String plain = "{\"seq_no\":" + String(sequence_) + ",\"data\":{";
   if (write >= 0) {
     plain += "\"properties\":[{\"property\":{\"base_type\":\"boolean\",\"value\":" +
@@ -231,30 +273,70 @@ void ApcLan::handleCommands(WebServer& server) {
   plain += "}}";
   String enc, sign;
   if (!encryptAndSign(plain, enc, sign)) {
+    diagnostics_.record(ApcDiagnostics::CallbackError, now, -1, 0, 500);
     server.send(500, "application/json", "{}");
     return;
   }
   // Sending the ciphertext is a delivery attempt, never physical confirmation.
-  bool more = write >= 0;  // A readback is queued for each write below.
-  for (int i = 0; i < 6; ++i)
-    if (i != write && deliveries_[i].phase == ApcDelivery::Queued) more = true;
-  for (int i = 0; i < 6; ++i)
-    if (i != read && reads_[i].queued) more = true;
-  server.send(more ? 206 : 200, "application/json", "{\"enc\":" + jsonString(enc) +
+  server.send(200, "application/json", "{\"enc\":" + jsonString(enc) +
               ",\"sign\":" + jsonString(sign) + "}");
   ++sequence_;
   lastCallbackMs_ = now;
   if (write >= 0) {
     deliveries_[write].sent(now);
+    diagnostics_.record(ApcDiagnostics::WriteSent, now, write, deliveries_[write].id,
+                        deliveries_[write].target);
     requestRead(write, deliveries_[write].id);
-    Serial.printf("APC %s request %u sent, attempt %u/%u; awaiting confirmation\n",
-      kNames[write], deliveries_[write].id, deliveries_[write].attempts,
-      ApcDelivery::kMaxAttempts);
   } else if (read >= 0) {
-    reads_[read].queued = false;
-    reads_[read].id = nextReadId_++;
-    reads_[read].issuedAt = now;
-    ++reads_[read].attempts;
+    reads_[read].sent(nextReadId_++, now);
+    diagnostics_.record(ApcDiagnostics::ReadSent, now, read, reads_[read].id);
+  }
+}
+
+int ApcLan::continuationStatus(uint32_t now) {
+  bool write;
+  if (nextOperation(now, write) < 0) return 200;
+  // Give the strip time to follow the response with its next fetch.
+  continuationPending_ = true;
+  continuationAt_ = now;
+  return 206;
+}
+
+int ApcLan::acceptWriteAck(uint32_t now, uint32_t id, int status) {
+  for (int i = 0; i < 6; ++i) {
+    auto& command = deliveries_[i];
+    if (!id || command.id != id) continue;
+    diagnostics_.record(ApcDiagnostics::WriteAck, now, i, id, status);
+    if (!command.waitingForAck(now) || now - command.queuedAt >= ApcDelivery::kLifetimeMs ||
+        status < 200 || status >= 300) return 200;
+    command.acknowledged = true;
+    return continuationStatus(now);
+  }
+  diagnostics_.record(ApcDiagnostics::WriteAck, now, -1, id, status);
+  return 200;
+}
+
+void ApcLan::deferTraffic(uint32_t milliseconds) {
+  deferredAt_ = millis();
+  deferMs_ = milliseconds;
+  notifyDue_ = true;
+}
+
+void ApcLan::readRejected(uint32_t id, int status) {
+  for (int i = 0; i < 6; ++i) {
+    auto& read = reads_[i];
+    if (!read.matches(id, millis())) continue;
+    diagnostics_.record(ApcDiagnostics::ReadRejected, millis(), i, id, status);
+    lastError_ = "state read rejected: HTTP " + String(status);
+    ++callbackErrors_;
+    if (status == 503) {
+      // The strip answered; its session is usable. Back off the whole strip.
+      read.sessionChanged();  // Requeue only this observation, retaining its budget.
+      deferTraffic(2000 * read.attempts);
+    } else {
+      read.finish();
+    }
+    break;
   }
 }
 
@@ -296,6 +378,11 @@ bool ApcLan::decryptAndVerify(const String& body, String& plain) {
 }
 
 void ApcLan::handleDatapoint(WebServer& server) {
+  if (pause_.active()) {
+    if (fromStrip(server)) diagnostics_.record(ApcDiagnostics::CallbackRejected, millis(), -1, 0, 503);
+    server.send(503, "application/json", "{}");
+    return;
+  }
   if (!fromStrip(server)) {
     server.send(403, "application/json", "{}");
     return;
@@ -305,20 +392,14 @@ void ApcLan::handleDatapoint(WebServer& server) {
   if (server.arg("plain").isEmpty()) {
     // Older modules answer an unsupported read with an empty error callback.
     // Acknowledge it to prevent an endless callback retry; never call it state.
-    for (int i = 0; i < 6; ++i) {
-      if (cmdId && reads_[i].id == cmdId && status >= 400) {
-        lastError_ = "state read rejected: HTTP " + String(status);
-        ++callbackErrors_;
-        reads_[i].id = 0;
-        Serial.printf("APC %s state read rejected: HTTP %d\n", kNames[i], status);
-      }
-    }
-    server.send(haveWork() ? 206 : 200, "application/json", "{}");
+    if (status >= 400) readRejected(cmdId, status);
+    server.send(200, "application/json", "{}");
     return;
   }
   String plain;
   if (!decryptAndVerify(server.arg("plain"), plain)) {
     ++callbackErrors_;
+    diagnostics_.record(ApcDiagnostics::CallbackError, millis(), -1, cmdId, 400);
     lastError_ = "invalid callback signature or session";
     freshRegistration_ = true;
     notifyDue_ = true;
@@ -326,8 +407,26 @@ void ApcLan::handleDatapoint(WebServer& server) {
     return;
   }
   lastCallbackMs_ = millis();
+  sessionHasTraffic_ = true;
+  diagnostics_.authenticated(millis(), cmdId);
+  if (status >= 400) {
+    readRejected(cmdId, status);
+    server.send(200, "application/json", "{}");
+    return;
+  }
   cJSON* root = cJSON_Parse(plain.c_str());
   cJSON* data = root ? cJSON_GetObjectItemCaseSensitive(root, "data") : nullptr;
+  cJSON* ack = cJSON_GetObjectItemCaseSensitive(data, "ack_status");
+  cJSON* ackId = cJSON_GetObjectItemCaseSensitive(data, "id");
+  if (cJSON_IsNumber(ack) && cJSON_IsString(ackId)) {
+    // An authenticated delivery acknowledgement can arrive after the caller
+    // timed out. Preserve its command ID without treating it as switch state.
+    const uint32_t id = strtoul(ackId->valuestring, nullptr, 10);
+    const int response = acceptWriteAck(millis(), id, ack->valueint);
+    cJSON_Delete(root);
+    server.send(response, "application/json", "{}");
+    return;
+  }
   cJSON* name = data ? cJSON_GetObjectItemCaseSensitive(data, "name") : nullptr;
   cJSON* value = data ? cJSON_GetObjectItemCaseSensitive(data, "value") : nullptr;
   const int index = cJSON_IsString(name) ? propertyIndex(name->valuestring) : -1;
@@ -335,105 +434,182 @@ void ApcLan::handleDatapoint(WebServer& server) {
     (cJSON_IsNumber(value) && (value->valuedouble == 0 || value->valuedouble == 1));
   if (index >= 0 && validValue && (status == 0 || (status >= 200 && status < 300))) {
     const uint8_t observed = cJSON_IsTrue(value) || (cJSON_IsNumber(value) && value->valueint == 1);
-    const Read& read = reads_[index];
+    const ApcRead& read = reads_[index];
     // An older read must not overwrite a newer request or confirm its target.
-    const bool currentRead = cmdId != 0 && read.id == cmdId &&
-      (read.generation == 0 ? !deliveries_[index].pending() : read.generation == deliveries_[index].id);
+    const bool currentRead = read.matches(cmdId, millis()) &&
+      (read.generation == 0 ? !deliveries_[index].pending() :
+        read.generation == deliveries_[index].id && deliveries_[index].pending() &&
+        millis() - deliveries_[index].queuedAt < ApcDelivery::kLifetimeMs);
     if (cmdId == 0 || currentRead) {
       values_[index] = observed;
       valueAt_[index] = millis();
+      diagnostics_.observe(millis(), index, cmdId, observed);
       if (currentRead && read.generation != 0 &&
           deliveries_[index].confirm(read.generation, observed)) {
         lastError_ = "";
         Serial.printf("APC %s request %u confirmed by state read\n", kNames[index], read.generation);
       }
+    } else {
+      diagnostics_.record(ApcDiagnostics::Ignored, millis(), index, cmdId, 1);
     }
-    if (currentRead) reads_[index].id = 0;
+    if (currentRead) {
+      if (read.generation && deliveries_[index].phase == ApcDelivery::Awaiting) {
+        reads_[index].sessionChanged();
+        deferTraffic(2000 * read.attempts);
+      } else {
+        reads_[index].finish();
+        notifyDue_ = true;
+      }
+    }
+  } else {
+    diagnostics_.record(ApcDiagnostics::Ignored, millis(), index, cmdId, status);
   }
   cJSON_Delete(root);
   // This is an HTTP acknowledgement, not a new encrypted command. Echoing a
   // device-direction ciphertext can make the module reject it and re-key.
-  server.send(haveWork() ? 206 : 200, "application/json", "{}");
+  server.send(continuationStatus(millis()), "application/json", "{}");
 }
 
-bool ApcLan::registerLocal(uint8_t notify) {
+bool ApcLan::registerLocal(bool fresh) {
   if (!configured_ || WiFi.status() != WL_CONNECTED) return false;
+  const uint32_t started = millis();
+  diagnostics_.record(ApcDiagnostics::RegisterStart, started, -1, 1, fresh ? 1 : 0);
   WiFiClient client;
   HTTPClient http;
   http.setTimeout(2500);
-  if (!http.begin(client, "http://" + stripIp_ + "/local_reg.json")) return false;
+  if (!http.begin(client, "http://" + stripIp_ + "/local_reg.json")) {
+    diagnostics_.registration(millis(), millis() - started, -100);
+    return false;
+  }
   http.addHeader("Content-Type", "application/json");
-  const String body = "{\"local_reg\":{\"uri\":\"/local_lan\",\"notify\":" +
-    String(notify) + ",\"ip\":\"" + WiFi.localIP().toString() +
+  const String body = "{\"local_reg\":{\"uri\":\"/local_lan\",\"notify\":1,\"ip\":\"" + WiFi.localIP().toString() +
     "\",\"port\":8080}}";
-  if (freshRegistration_) clearSession();
-  const int status = freshRegistration_ ? http.POST(body) : http.PUT(body);
+  const int status = fresh ? http.POST(body) : http.PUT(body);
   http.end();
+  diagnostics_.registration(millis(), millis() - started, status);
   lastRegisterMs_ = millis();
+  if (fresh) {
+    lastFreshRegisterMs_ = lastRegisterMs_;
+    if (status == 202) clearSession();
+  }
   lastRegisterStatus_ = status;
   if (status != 202) lastError_ = "registration failed: " + String(status);
   if (status >= 400) freshRegistration_ = true;
   return status == 202;
 }
 
-bool ApcLan::haveWork() const {
-  for (int i = 0; i < 6; ++i)
-    if (deliveries_[i].phase == ApcDelivery::Queued || reads_[i].queued) return true;
-  return false;
+int ApcLan::nextOperation(uint32_t now, bool& write) const {
+  write = false;
+  if (deferMs_ && now - deferredAt_ < deferMs_) return -1;
+  for (const auto& read : reads_) if (read.id) return -1;
+  // Finish the issued write and its readback before touching another outlet.
+  int firstWrite = -1, firstRead = -1;
+  for (int i = 0; i < 6; ++i) {
+    const auto& command = deliveries_[i];
+    const auto& read = reads_[i];
+    const bool readable = read.queued && read.withinLifetime(now) && read.attempts < ApcRead::kMaxAttempts;
+    if (command.phase == ApcDelivery::Awaiting)
+      return !command.waitingForAck(now) && readable && read.generation == command.id &&
+        now - command.queuedAt < ApcDelivery::kLifetimeMs ? i : -1;
+    if (command.phase == ApcDelivery::Queued && now - command.queuedAt < ApcDelivery::kLifetimeMs &&
+        (firstWrite < 0 || now - command.queuedAt > now - deliveries_[firstWrite].queuedAt ||
+         (command.queuedAt == deliveries_[firstWrite].queuedAt && command.id < deliveries_[firstWrite].id))) firstWrite = i;
+    if (firstRead < 0 && readable && !read.generation) firstRead = i;
+  }
+  write = firstWrite >= 0;
+  return write ? firstWrite : firstRead;
 }
 
 void ApcLan::requestRead(int index, uint32_t generation) {
-  reads_[index] = Read();
-  reads_[index].queued = true;
-  reads_[index].generation = generation;
+  if (reads_[index].active && reads_[index].generation == generation) return;
+  reads_[index].request(millis(), generation);
   notifyDue_ = true;
 }
 
 void ApcLan::refreshStates() {
+  diagnostics_.record(ApcDiagnostics::Refresh, millis());
   for (int i = 0; i < 6; ++i)
     requestRead(i, deliveries_[i].pending() ? deliveries_[i].id : 0);
   lastRefreshMs_ = millis();
 }
 
 void ApcLan::tick() {
-  if (!configured_ || WiFi.status() != WL_CONNECTED) return;
+  const uint32_t sampleNow = millis();
+  if (sampleNow - lastHeapSampleMs_ >= 1000) {
+    freeHeapSample_ = ESP.getFreeHeap();
+    lastHeapSampleMs_ = sampleNow;
+  }
+  diagnostics_.loop(sampleNow, freeHeapSample_);
+  const bool networkConnected = WiFi.status() == WL_CONNECTED;
+  if (!haveNetworkState_ || networkConnected != lastNetworkConnected_) {
+    diagnostics_.record(ApcDiagnostics::NetworkState, millis(), -1, 0, networkConnected ? 1 : 0);
+    haveNetworkState_ = true;
+    lastNetworkConnected_ = networkConnected;
+    // One snapshot at startup/reconnect, not one on every session handshake.
+    if (networkConnected && configured_ && !pause_.active()) refreshStates();
+  }
+  if (pause_.expired(millis())) resume();
+  if (pause_.active()) return;
+  if (!configured_) return;
   const uint32_t now = millis();
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (deferMs_ && now - deferredAt_ >= deferMs_) deferMs_ = 0;
   for (int i = 0; i < 6; ++i) {
     const auto prior = deliveries_[i].phase;
-    if (deliveries_[i].tick(now)) {
-      // Lost ciphertext can desynchronize CBC for the entire session. Re-key
-      // before resending instead of indefinitely using stale session keys.
-      freshRegistration_ = true;
-      notifyDue_ = true;
-      reads_[i] = Read();
-    }
+    deliveries_[i].tick(now);
+    if (prior == ApcDelivery::Awaiting && !reads_[i].active)
+      deliveries_[i].phase = ApcDelivery::Unconfirmed;
     if (prior != deliveries_[i].phase && deliveries_[i].phase == ApcDelivery::Unconfirmed) {
       lastError_ = String(kNames[i]) + " request " + String(deliveries_[i].id) + " unconfirmed";
+      diagnostics_.record(ApcDiagnostics::Unconfirmed, now, i, deliveries_[i].id, deliveries_[i].attempts);
+      captureIncident(ApcDiagnostics::UnconfirmedWrite);
+      if (reads_[i].generation == deliveries_[i].id) reads_[i].finish();
       Serial.printf("APC %s request %u unconfirmed after %u attempts; retries stopped\n",
         kNames[i], deliveries_[i].id, deliveries_[i].attempts);
     }
   }
-  if (now - lastRefreshMs_ >= 30000) refreshStates();
-  if (haveWork() && sessionReady_ && now - lastCallbackMs_ >= 30000) {
-    freshRegistration_ = true;
-    notifyDue_ = true;
+  for (int i = 0; i < 6; ++i) {
+    const auto progress = reads_[i].tick(now);
+    if (progress == ApcRead::Retry) {
+      freshRegistration_ = true;
+      notifyDue_ = true;
+      diagnostics_.record(ApcDiagnostics::RetrySession, now, i, reads_[i].generation);
+    } else if (progress == ApcRead::Expired) {
+      diagnostics_.record(ApcDiagnostics::ReadRejected, now, i, reads_[i].generation, 408);
+      // An idle strip is expected to have old observations in on-demand mode.
+      // Capture missing observations only after an actual request fails.
+      captureIncident(ApcDiagnostics::NoObservation);
+    }
   }
-  const uint32_t interval = haveWork() ? 3000 : 10000;
-  if (lastRegisterMs_ == 0 ||
-      (notifyDue_ && now - lastRegisterMs_ >= 300) ||
-      now - lastRegisterMs_ >= interval) {
-    // Pace retries when a registration failed, even if work remains queued.
-    if (lastRegisterMs_ && lastRegisterStatus_ != 202 && now - lastRegisterMs_ < 3000) return;
-    notifyDue_ = false;
-    registerLocal(haveWork() ? 1 : 0);
-  }
+  bool write;
+  if (nextOperation(now, write) < 0) return;
+  // Leave the registration idle when there is no work. During an exchange,
+  // let the strip follow a continuation before sending another registration.
+  if (continuationPending_ && now - continuationAt_ < 3000) return;
+  continuationPending_ = false;
+  const uint32_t sinceRegister = now - lastRegisterMs_;
+  const uint32_t sinceCallback = now - lastCallbackMs_;
+  const uint32_t interval = notifyDue_ && lastRegisterStatus_ == 202 ? 500 : 10000;
+  if (lastRegisterMs_ && sinceRegister < interval) return;
+  if (sessionReady_ && sinceCallback < 500) return;
+  // A handshake is distinct from a completed command exchange. Space fresh
+  // registrations even when the strip keeps handshaking without fetching.
+  const bool canRekey = !lastFreshRegisterMs_ || now - lastFreshRegisterMs_ >= 30000;
+  const bool fresh = canRekey &&
+    (freshRegistration_ || !sessionReady_ || sinceCallback >= 30000 || !sessionHasTraffic_);
+  if (!sessionReady_ && !fresh) return;
+  notifyDue_ = false;
+  registerLocal(fresh);
 }
 
 bool ApcLan::queue(const String& name, uint8_t value) {
   const int index = propertyIndex(name);
   if (!configured_ || index < 0 || value > 1) return false;
+  if (deliveries_[index].pending() && deliveries_[index].target == value &&
+      millis() - deliveries_[index].queuedAt < ApcDelivery::kLifetimeMs) return true;
   deliveries_[index].queue(nextRequestId_++, value, millis());
-  reads_[index] = Read();
+  diagnostics_.record(ApcDiagnostics::Queued, millis(), index, deliveries_[index].id, value);
+  reads_[index] = ApcRead();
   // A previous observation is no longer evidence for this new target.
   values_[index] = -1;
   notifyDue_ = true;
@@ -450,8 +626,68 @@ void ApcLan::handleApi(WebServer& server) {
     server.send(200, "application/json", statusJson());
     return;
   }
+  if ((path == "/v1/apc/diagnostics" || path == "/v1/apc/diagnostics/incident") &&
+      server.method() == HTTP_GET) {
+    if (path.endsWith("/incident") && !incidentAvailable_) {
+      server.send(404, "application/json", "{\"error\":\"no captured incident\"}");
+      return;
+    }
+    const uint32_t after = strtoul(server.arg("after").c_str(), nullptr, 10);
+    uint32_t limit = strtoul(server.arg("limit").c_str(), nullptr, 10);
+    if (!limit || limit > 16) limit = 16;
+    server.send(200, "application/json", diagnosticsJson(path.endsWith("/incident")
+      ? retainedTrace.trace : diagnostics_.data(), after, limit));
+    return;
+  }
+  if (path == "/v1/apc/diagnostics/clear" && server.method() == HTTP_POST) {
+    retainedTrace.magic = 0;
+    incidentAvailable_ = false;
+    server.send(200, "application/json", "{\"cleared\":true}");
+    return;
+  }
+  if (path == "/v1/apc/pause" && server.method() == HTTP_POST) {
+    const String secondsArg = server.arg("seconds");
+    bool valid = !secondsArg.isEmpty() && secondsArg.length() <= 3;
+    for (char c : secondsArg) if (c < '0' || c > '9') valid = false;
+    const uint32_t seconds = strtoul(secondsArg.c_str(), nullptr, 10);
+    if (!valid || !pause_.start(millis(), seconds)) {
+      server.send(400, "application/json", "{\"error\":\"seconds must be 1..900\"}");
+      return;
+    }
+    diagnostics_.record(ApcDiagnostics::Pause, millis(), -1, seconds);
+    for (int i = 0; i < 6; ++i) {
+      if (deliveries_[i].pending()) {
+        diagnostics_.record(ApcDiagnostics::Cancelled, millis(), i, deliveries_[i].id);
+        deliveries_[i].phase = ApcDelivery::Unconfirmed;
+      }
+      reads_[i] = ApcRead();
+      values_[i] = -1;
+    }
+    notifyDue_ = false;
+    clearSession();
+    server.send(200, "application/json", "{\"paused\":true}");
+    return;
+  }
+  if (path == "/v1/apc/resume" && server.method() == HTTP_POST) {
+    if (pause_.active()) resume();
+    server.send(200, "application/json", "{\"paused\":false}");
+    return;
+  }
+  if (pause_.active()) {
+    server.send(503, "application/json", "{\"error\":\"APC paused for diagnostics\"}");
+    return;
+  }
   if (path == "/v1/apc/refresh" && server.method() == HTTP_POST) {
-    refreshStates();
+    if (server.hasArg("property")) {
+      const int index = propertyIndex(server.arg("property"));
+      if (index < 0) {
+        server.send(400, "application/json", "{\"error\":\"invalid property\"}");
+        return;
+      }
+      requestRead(index, deliveries_[index].pending() ? deliveries_[index].id : 0);
+    } else {
+      refreshStates();
+    }
     server.send(202, "application/json", "{\"queued\":true}");
     return;
   }
@@ -489,7 +725,7 @@ String ApcLan::infoJson() const {
 
 String ApcLan::statusJson() const {
   String result = "{\"connected\":";
-  result += sessionReady_ && millis() - lastRegisterMs_ < 30000 ? "true" : "false";
+  result += sessionReady_ && sessionHasTraffic_ && millis() - lastCallbackMs_ < 30000 ? "true" : "false";
   String pending;
   for (int i = 0; i < 6; ++i) if (deliveries_[i].pending()) { pending = kNames[i]; break; }
   result += ",\"pending\":" + jsonString(pending) + ",\"switches\":{";
@@ -509,6 +745,121 @@ String ApcLan::statusJson() const {
   }
   result += "},\"diagnostics\":{\"lastRegisterStatus\":" + String(lastRegisterStatus_) +
     ",\"keyExchanges\":" + String(keyExchanges_) + ",\"callbackErrors\":" + String(callbackErrors_) +
-    ",\"lastError\":" + jsonString(lastError_) + "}";
+    ",\"lastError\":" + jsonString(lastError_) + "},\"health\":{\"paused\":" +
+    (pause_.active() ? "true" : "false") + ",\"readMode\":\"on_demand\",\"observationsStale\":" +
+    (diagnostics_.stale(millis()) ? "true" : "false") + ",\"incidentAvailable\":" +
+    (incidentAvailable_ ? "true" : "false") + "}";
   return result + "}";
+}
+
+void ApcLan::captureIncident(ApcDiagnostics::Reason reason) {
+  if (incidentAvailable_) return;
+  diagnostics_.record(ApcDiagnostics::Stall, millis(), -1, reason);
+  retainedTrace.magic = 0;
+  retainedTrace.trace = diagnostics_.snapshot(millis(), reason);
+  retainedTrace.trace.protocol = protocolSnapshot();
+  retainedTrace.checksum = apcTraceChecksum(retainedTrace.trace);
+  retainedTrace.magic = kTraceMagic;  // Commit last; interrupted copies fail validation.
+  incidentAvailable_ = true;
+}
+
+void ApcLan::resume() {
+  pause_.stop();
+  clearSession();
+  freshRegistration_ = true;
+  lastRegisterMs_ = 0;
+  lastFreshRegisterMs_ = 0;
+  notifyDue_ = false;
+  diagnostics_.resumed(millis());
+  refreshStates();
+}
+
+String ApcLan::diagnosticsJson(const ApcTraceSnapshot& trace, uint32_t after, uint32_t limit) const {
+  const auto protocol = trace.reason ? trace.protocol : protocolSnapshot();
+  String result;
+  result.reserve(6144);
+  result = "{\"schema\":1,\"bootId\":" + String(trace.bootId) +
+    ",\"currentBootId\":" + String(diagnostics_.data().bootId) +
+    ",\"resetReason\":" + String(trace.resetReason) + ",\"session\":" + String(trace.session) +
+    ",\"uptimeMs\":" + String(millis()) + ",\"capturedAtMs\":" + String(trace.capturedAtMs) +
+    ",\"reason\":" + String(trace.reason) + ",\"incidentAvailable\":" +
+    (incidentAvailable_ ? "true" : "false") + ",\"paused\":" + (pause_.active() ? "true" : "false") +
+    ",\"pauseRemainingMs\":" + String(pause_.remaining(millis())) +
+    ",\"wifiConnected\":" + (WiFi.status() == WL_CONNECTED ? "true" : "false") +
+    ",\"freeHeap\":" + String(ESP.getFreeHeap()) +
+    ",\"currentBootMinimumFreeHeap\":" + String(ESP.getMinFreeHeap()) +
+    ",\"minimumFreeHeap\":" + String(trace.minimumFreeHeap) +
+    ",\"maxLoopGapMs\":" + String(trace.maxLoopGapMs) +
+    ",\"lastRegistrationDurationMs\":" + String(trace.lastRegistrationDurationMs) +
+    ",\"maxRegistrationDurationMs\":" + String(trace.maxRegistrationDurationMs) +
+    ",\"counters\":{\"registrations\":" + String(trace.registrations) +
+    ",\"keyExchanges\":" + String(trace.keyExchanges) +
+    ",\"commandFetches\":" + String(trace.commandFetches) +
+    ",\"authenticatedCallbacks\":" + String(trace.authenticatedCallbacks) +
+    ",\"acceptedObservations\":" + String(trace.acceptedObservations) + "},\"lastAtMs\":{\"keyExchange\":" +
+    String(trace.lastKeyExchangeMs) + ",\"commandFetch\":" + String(trace.lastFetchMs) +
+    ",\"authenticatedCallback\":" + String(trace.lastAuthenticatedMs) +
+    ",\"observation\":" + String(trace.lastObservationMs) + "},\"protocol\":{\"sequence\":" +
+    String(protocol.sequence) + ",\"registerStatus\":" + String(protocol.registerStatus) +
+    ",\"lastRegisterMs\":" + String(protocol.lastRegisterMs) +
+    ",\"lastCallbackMs\":" + String(protocol.lastCallbackMs) +
+    ",\"lastRefreshMs\":" + String(protocol.lastRefreshMs) +
+    ",\"sessionReady\":" + (protocol.sessionReady ? "true" : "false") +
+    ",\"freshRegistration\":" + (protocol.freshRegistration ? "true" : "false") +
+    ",\"notifyDue\":" + (protocol.notifyDue ? "true" : "false") + "},\"observations\":[";
+  const uint32_t reference = trace.reason ? trace.capturedAtMs : millis();
+  for (int i = 0; i < 6; ++i) {
+    if (i) result += ',';
+    result += "{\"property\":" + jsonString(kNames[i]) + ",\"ageMs\":";
+    result += trace.observationMask & (1U << i) ? String(reference - trace.observationAtMs[i]) : "null";
+    result += ",\"observed\":" + (protocol.observed[i] < 0 ? String("null") :
+      String(protocol.observed[i] ? "true" : "false")) +
+      ",\"writeId\":" + String(protocol.writeIds[i]) + ",\"target\":" + String(protocol.targets[i]) +
+      ",\"phase\":" + String(protocol.phases[i]) + ",\"writeAttempts\":" + String(protocol.writeAttempts[i]) +
+      ",\"readId\":" + String(protocol.readIds[i]) + ",\"readGeneration\":" + String(protocol.readGenerations[i]) +
+      ",\"readAttempts\":" + String(protocol.readAttempts[i]) +
+      ",\"readQueued\":" + (protocol.queuedReadMask & (1U << i) ? "true" : "false") + "}";
+  }
+  const uint32_t first = (trace.head + ApcTraceSnapshot::kCapacity - trace.count) % ApcTraceSnapshot::kCapacity;
+  const uint32_t oldest = trace.count ? trace.events[first].number : 0;
+  result += "],\"oldestEvent\":" + String(oldest) + ",\"totalEvents\":" + String(trace.totalEvents) +
+    ",\"gap\":" + (after && oldest > after && oldest - after > 1 ? "true" : "false") + ",\"events\":[";
+  uint32_t used = 0, cursor = after;
+  bool more = false;
+  for (uint32_t i = 0; i < trace.count; ++i) {
+    const auto& event = trace.events[(first + i) % ApcTraceSnapshot::kCapacity];
+    if (event.number <= after) continue;
+    if (used == limit) { more = true; break; }
+    if (used++) result += ',';
+    result += "{\"number\":" + String(event.number) + ",\"atMs\":" + String(event.atMs) +
+      ",\"session\":" + String(event.session) + ",\"kind\":" + jsonString(traceKind(event.kind)) +
+      ",\"property\":" + (event.property >= 0 && event.property < 6 ? jsonString(kNames[event.property]) : "null") +
+      ",\"request\":" + String(event.request) + ",\"detail\":" + String(event.detail) + "}";
+    cursor = event.number;
+  }
+  return result + "],\"nextAfter\":" + String(cursor) + ",\"more\":" + (more ? "true" : "false") + "}";
+}
+
+ApcProtocolSnapshot ApcLan::protocolSnapshot() const {
+  ApcProtocolSnapshot snapshot{};
+  snapshot.sequence = sequence_;
+  snapshot.lastRegisterMs = lastRegisterMs_;
+  snapshot.lastCallbackMs = lastCallbackMs_;
+  snapshot.lastRefreshMs = lastRefreshMs_;
+  snapshot.registerStatus = lastRegisterStatus_;
+  snapshot.sessionReady = sessionReady_;
+  snapshot.freshRegistration = freshRegistration_;
+  snapshot.notifyDue = notifyDue_;
+  for (int i = 0; i < 6; ++i) {
+    snapshot.writeIds[i] = deliveries_[i].id;
+    snapshot.readIds[i] = reads_[i].id;
+    snapshot.readGenerations[i] = reads_[i].generation;
+    snapshot.phases[i] = deliveries_[i].phase;
+    snapshot.writeAttempts[i] = deliveries_[i].attempts;
+    snapshot.readAttempts[i] = reads_[i].attempts;
+    snapshot.targets[i] = deliveries_[i].target;
+    snapshot.observed[i] = values_[i];
+    if (reads_[i].queued) snapshot.queuedReadMask |= uint8_t(1U << i);
+  }
+  return snapshot;
 }

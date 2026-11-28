@@ -1,6 +1,17 @@
-# Validation and known limits — v0.1.0 beta
+# Validation and known limits
 
-## Checks completed on October 23, 2026
+## Current source
+
+The updated APC core was exercised on a PH6U4X32W in the original integration.
+The strip acknowledged individual writes and returned matching state readbacks
+for both directions of a monitor routine and the indicator LED. The regression
+tests cover the command scheduler, write acknowledgements, missing replies,
+idle silence, and bounded recovery. The standalone wrapper and driver are
+covered by the firmware build and simulated Edge tests. A complete physical
+installation of the updated standalone build and multi-day reliability remain
+unverified.
+
+## v0.1.0 beta checks completed on October 23, 2026
 
 - **17 simulated Edge driver tests** passed using the real Lua driver:
   routing, observed-only events, unknown-state handling, bounded retries,

@@ -7,7 +7,7 @@
 #include "apc_lan.h"
 
 namespace {
-constexpr char kFirmware[] = "surgearrest-0.1.0";
+constexpr char kFirmware[] = "surgearrest-0.1.1-dev";
 WebServer server(80);
 WebServer callbacks(8080);
 ApcLan apc;

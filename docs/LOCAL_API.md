@@ -8,7 +8,7 @@ discovery identifies the board by its MAC-derived bridge ID.
 | --- | --- | --- |
 | `GET /v1/info` | None | `apiVersion`, `bridgeId`, firmware identifier, configured flag, supported switch names; no token or LAN key |
 | `GET /v1/apc` | `X-APC-Token` | Strip session status, observations, command states, and diagnostics |
-| `POST /v1/apc/refresh` | `X-APC-Token` | Queues reads; 202 is acceptance, not fresh data |
+| `POST /v1/apc/refresh` | `X-APC-Token` | Queues a full snapshot. Pass `?property={property}` for a single control. HTTP 202 means the read is queued. |
 | `POST /v1/apc/{property}/on` | `X-APC-Token` | Queues an absolute On request |
 | `POST /v1/apc/{property}/off` | `X-APC-Token` | Queues an absolute Off request |
 
@@ -19,9 +19,16 @@ other methods/paths return 404. Writes do not require a request body.
 
 The status object includes `switches` (booleans or `null`), `commands` (request
 ID, target, phase, and attempt count), and `diagnostics` (registration status,
-key exchanges, callback errors, and last error). `connected` describes the
-local session bookkeeping, not guaranteed current physical state.
-Strip observations expire after 90 seconds.
+key exchanges, callback errors, and last error). `connected` requires a session
+with recent command or callback traffic. It can be false during normal idle
+operation. Strip observations expire after 90 seconds.
+
+The current source also provides token-protected `GET /v1/apc/diagnostics` and
+`GET /v1/apc/diagnostics/incident` for recent events and the first captured
+failure. Pass `?after={eventNumber}&limit=16` to page through the records.
+`POST /v1/apc/pause?seconds={seconds}` temporarily suspends strip traffic and
+clears pending work. Use a value from 1 to 900. `POST /v1/apc/resume` ends the
+pause early and queues a fresh snapshot.
 
 The `/local_lan` endpoints implement the strip’s Ayla callback protocol. Their
 source IP is restricted to the configured strip. Encrypted datapoints require

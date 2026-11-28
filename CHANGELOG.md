@@ -1,5 +1,18 @@
 # Release history
 
+## Unreleased
+
+- Serialize strip writes and send each fetched power command once. Wait for
+  an authenticated acknowledgement before requesting state, with a bounded
+  read fallback when the acknowledgement is missing.
+- Stop idle registrations and 30-second polling. A parent Refresh requests
+  all six controls, and a child Refresh requests its own control.
+- Space fresh LAN sessions and retry busy or missing readbacks within the
+  request deadline.
+- Add token-protected, bounded protocol history and a temporary diagnostic pause.
+- Add firmware regression coverage for acknowledged writes, missing callbacks,
+  and a strip that handshakes without fetching commands.
+
 ## v0.1.0 beta — 2026-10-23
 
 - Standalone SurgeArrest ESP32 firmware for APC PH6U4X32W.

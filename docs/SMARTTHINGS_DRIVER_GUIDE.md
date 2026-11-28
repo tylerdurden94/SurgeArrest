@@ -30,15 +30,17 @@ SmartThings setting. No other driver preferences are exposed in v0.1.0.
 
 ## Feedback, refresh, and retries
 
-- The ESP32 requests actual strip state every **30 seconds** and after commands.
-- The hub reads the ESP32’s cached state every **60 seconds**. Refresh reads that
-  cache; it does not itself force a fresh strip transaction.
-- After an accepted command, the driver checks at 2, 9, 18, and 25 seconds.
+- The current firmware requests strip state at startup, on reconnect, after
+  commands, and on explicit Refresh. It stops registering while idle.
+- The hub reads the ESP32’s cached state every **60 seconds**. Explicit Refresh
+  requests all six values from the parent or a single value from a child.
+- After an accepted command, the driver checks the cache at 2, 9, 18, 25, and
+  46 seconds.
 - Transient hub-to-ESP32 delivery failures get at most three attempts.
-- The ESP32 makes at most three delivery attempts to the strip, renewing its
-  session between retries. Requests expire after 45 seconds. A new request for
-  the same control replaces its older target.
-- Acceptance or ciphertext delivery does not count as physical confirmation.
+- The ESP32 sends each fetched write once and can retry the state check.
+  Requests expire after 45 seconds. A new target replaces the pending target
+  for the same control.
+- Confirmation requires a matching authenticated strip reading.
 
 A reading expires to `null` after **90 seconds** without a fresh observation.
 The driver emits only boolean observations, so SmartThings retains the last

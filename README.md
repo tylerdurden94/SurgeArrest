@@ -38,8 +38,8 @@ bridge, driver, setup tools, and documentation. Use a dedicated board for it.
 | USB controls | Two controllable USB charger groups; this does not imply one switch per physical USB socket |
 | Strip LED | On/off from the parent strip page and a separate child device |
 | Individual devices | Six child devices for routines, rooms, and Alexa; rename them in SmartThings |
-| Local state feedback | Authenticated strip readbacks, periodic reads every 30 seconds, and reads after commands |
-| Bounded retries | Up to three strip delivery attempts; newer requests replace older requests for the same control |
+| Local state feedback | Authenticated strip readbacks at startup, on explicit Refresh, and after commands |
+| Serialized switching | One control at a time, with a bounded state check after each write |
 | Open source | Firmware, Edge driver, setup tools, and automated tests |
 
 SmartThings shows a parent strip device plus six children. The parent’s main
@@ -69,6 +69,9 @@ Get the **[v0.1.0 beta release](https://github.com/tylerdurden94/SurgeArrest/rel
 The beginner guide covers source download, the prebuilt firmware, USB
 configuration, driver installation, discovery, and Alexa linking. Advanced
 users can build the firmware and package the driver themselves.
+The default branch contains newer firmware and driver source with on-demand
+reads and revised command timing. To use those changes, build the firmware
+and package the driver from source. The v0.1.0 downloads predate these changes.
 
 This is a **beta**. The APC protocol and driver behavior were exercised on the
 reference strip in the original integration, including a WAN-blocked control

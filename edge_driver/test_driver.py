@@ -70,7 +70,8 @@ function parent:emit_component_event(c,e) events[c.id]=e.value end
 function child:emit_event(e) events.child=e.value end
 fields.bridge_ip,fields.bridge_port='127.0.0.1',80
 function command(value) driver.capability_handlers.switch[value](driver,child,{component='main'}) end
-function refresh() driver.capability_handlers.refresh.refresh(driver,child,{}) end
+function refresh() scheduled[60]() end
+function explicit_refresh(device) driver.capability_handlers.refresh.refresh(driver,device or child,{}) end
 function timer() local f=table.remove(timers,1);if f then f() end end
 '''
 
@@ -142,6 +143,26 @@ class DriverTests(unittest.TestCase):
 
     def test_invalid_observation_is_not_switch_state(self):
         self.lua.execute("reading.switches.outlet1='on';refresh();assert(next(events)==nil)")
+
+    def test_explicit_refresh_targets_parent_or_child(self):
+        self.lua.execute("""
+          explicit_refresh()
+          explicit_refresh(parent)
+          assert(requests[1].method=='POST' and requests[1].url:match('/refresh%?property=outlet1$'))
+          assert(requests[2].method=='POST' and requests[2].url:match('/v1/apc/refresh$'))
+          while #timers>0 do timer() end
+          assert(#requests==10)
+          for i=3,10 do assert(requests[i].method=='GET' and requests[i].url:match('/v1/apc$')) end
+        """)
+
+    def test_scheduled_and_command_checks_read_only_cache(self):
+        self.lua.execute("""
+          command('on')
+          while #timers>0 do timer() end
+          scheduled[60]()
+          assert(#requests==7)
+          for i=2,7 do assert(requests[i].method=='GET' and requests[i].url:match('/v1/apc$')) end
+        """)
 
 
 if __name__ == '__main__':
