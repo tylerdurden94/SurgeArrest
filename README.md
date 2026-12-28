@@ -65,6 +65,11 @@ modification to the surge protector is needed. Keep its normal load ratings.
 
 ## Downloads and installation
 
+The current source (`surgearrest-0.1.2-dev`) adds session expiry, a state
+check before switching, and a cooldown after missing replies. See the
+[change log](CHANGELOG.md) and [timeout behavior](docs/LOCAL_API.md).
+These changes require a source build and are absent from the v0.1.1 downloads.
+
 Get the **[v0.1.1 beta release](https://github.com/tylerdurden94/SurgeArrest/releases/tag/v0.1.1)**.
 The beginner guide covers source download, the prebuilt firmware, USB
 configuration, driver installation, discovery, and Alexa linking. Advanced

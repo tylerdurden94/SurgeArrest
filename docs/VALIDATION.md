@@ -2,14 +2,17 @@
 
 ## Current source
 
-The updated APC core was exercised on a PH6U4X32W in the original integration.
-The strip acknowledged individual writes and returned matching state readbacks
-for both directions of a monitor routine and the indicator LED. The regression
-tests cover the command scheduler, write acknowledgements, missing replies,
-idle silence, and bounded recovery. The standalone wrapper and driver are
-covered by the firmware build and simulated Edge tests. A complete physical
-installation of the updated standalone build and multi-day reliability remain
-unverified.
+The current APC core was tested on a reference PH6U4X32W using a different
+ESP32 wrapper. Three of six startup reads completed. A subsequent explicit
+refresh returned all six authenticated readings. The bridge sent one
+maintenance PUT, expired the session and obtained a fresh reading in a
+new session. A later maintenance PUT timed out. The intermittent loss of
+responses remains under investigation.
+
+These hardware checks were read-only. Host tests simulate switching three
+loads in both directions, missed responses, late fetches, cancellation,
+cooldown and session expiry. A complete physical installation of this
+standalone build and multi-day reliability remain unverified.
 
 ## v0.1.0 beta checks completed on October 23, 2026
 

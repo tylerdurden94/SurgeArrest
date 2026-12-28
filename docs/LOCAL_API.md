@@ -23,6 +23,29 @@ key exchanges, callback errors, and last error). `connected` requires a session
 with recent command or callback traffic. It can be false during normal idle
 operation. Strip observations expire after 90 seconds.
 
+## Command handling in the development firmware
+
+HTTP 202 means the bridge accepted the request. It first reads the requested
+control. An up-to-date matching state completes the request without switching.
+Identical pending requests share one deadline. The bridge clears the old
+reading when it sends a write and requires a fresh observation to confirm it.
+
+The bridge allows six seconds from the strip fetching a state check to
+fetching the corresponding write. If this window expires, a write receives
+no acknowledgement within ten seconds, or an acknowledged write cannot be
+confirmed, the bridge cancels remaining work across the strip. Pending
+commands become `unconfirmed`. Commands and refreshes return HTTP 503 for
+30 seconds. The bridge drops cancelled requests and does not replay them
+when the cooldown ends. Some controls in a routine may already have switched.
+Check the actual state before submitting another request.
+
+After a successful exchange the bridge sends one maintenance PUT with
+`notify=0` after ten quiet seconds. It retires the session after 30 seconds
+without a callback. The next request starts a new session. A successful
+registration by itself does not confirm strip state.
+
+## Diagnostics and setup
+
 The current source also provides token-protected `GET /v1/apc/diagnostics` and
 `GET /v1/apc/diagnostics/incident` for recent events and the first captured
 failure. Pass `?after={eventNumber}&limit=16` to page through the records.

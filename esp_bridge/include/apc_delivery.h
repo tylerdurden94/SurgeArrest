@@ -17,6 +17,8 @@ struct ApcDelivery {
   uint8_t target = 0;
   uint8_t attempts = 0;
   bool acknowledged = false;
+  // Only a matching pre-write observation in this session can authorize a write.
+  bool checked = false;
 
   void queue(uint32_t newId, uint8_t value, uint32_t now) {
     id = newId;
@@ -25,6 +27,7 @@ struct ApcDelivery {
     sentAt = 0;
     attempts = 0;
     acknowledged = false;
+    checked = false;
     phase = Queued;
   }
 

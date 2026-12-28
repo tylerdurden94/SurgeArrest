@@ -1,5 +1,17 @@
 # Release history
 
+## Unreleased
+
+- Run LAN registration in a separate task so slow requests no longer block
+  the strip's callbacks or the hub API.
+- Check the current state before switching. Merge duplicate requests, skip
+  redundant writes and clear the old reading when sending a write.
+- Send one maintenance PUT after a successful exchange. Retire the session
+  after 30 seconds without callbacks and start fresh on the next request.
+- Cancel pending controls on a timed-out state check, missing acknowledgement
+  or failed write confirmation. During the following 30 seconds, commands
+  and refreshes return HTTP 503. The bridge never replays cancelled requests.
+
 ## v0.1.1 beta — 2026-11-28
 
 - Serialize strip writes and send each fetched power command once. Wait for

@@ -75,7 +75,7 @@ class ApcDiagnostics {
     WriteSent, ReadSent, Observation, CallbackError, ReadRejected,
     Refresh, RetrySession, WatchdogSession, Queued, Unconfirmed,
     Pause, Resume, Cancelled, LoopDelay, Stall, Authenticated, Ignored,
-    CallbackRejected, NetworkState, WriteAck
+    CallbackRejected, NetworkState, WriteAck, Duplicate, Checked, AlreadySet, Mismatch
   };
   enum Reason : uint32_t { NoIncident = 0, NoObservation = 1, UnconfirmedWrite = 2 };
 

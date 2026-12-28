@@ -24,13 +24,45 @@ class ApcLan {
 
  private:
   bool fromStrip(WebServer& server) const;
-  bool registerLocal(bool fresh);
+  // Only the main loop touches the bridge state. The network worker gets
+  // copies of the two IPv4 addresses and the registration mode, no commands.
+  struct Registration {
+    char strip[16];
+    char local[16];
+    bool fresh;
+    bool keepAlive;
+  };
+  struct Mailbox {
+    QueueHandle_t jobs = nullptr;
+    QueueHandle_t results = nullptr;
+  } mailbox_;
+  static int sendRegistration(const Registration& job);
+  static void registrationWorker(void* context);
+  bool startWorker();
+  void registerLocal(bool fresh, bool keepAlive = false);
+  void stopBatch(uint32_t now, int failed);
+  // This strip reports keep_alive=30. Limit renewal to the end of a
+  // successful user exchange, then let the mobile-style session go idle.
+  static constexpr uint32_t kSessionMs = 30000;
+  static constexpr uint32_t kKeepAliveMs = kSessionMs / 3;
+  bool keepAliveDue_ = false;
+  bool registeringKeepAlive_ = false;
+  bool coolingDown_ = false;
+  uint32_t failedAt_ = 0;
+  void pollRegistration();
+  void invalidateRegistration();
+  bool registering_ = false;
+  bool discardResult_ = false;
+  bool registeringFresh_ = false;
+  bool registrationProgress_ = false;
+  uint32_t registrationStarted_ = 0;
   bool queue(const String& name, uint8_t value);
   bool encryptAndSign(const String& plain, String& enc, String& sign);
   bool decryptAndVerify(const String& body, String& plain);
   int nextOperation(uint32_t now, bool& write) const;
   int continuationStatus(uint32_t now);
   int acceptWriteAck(uint32_t now, uint32_t id, int status);
+  void acceptObservation(int index, uint32_t cmdId, uint8_t observed);
   void deferTraffic(uint32_t milliseconds);
   void readRejected(uint32_t id, int status);
   void requestRead(int index, uint32_t generation);
@@ -54,6 +86,7 @@ class ApcLan {
   bool sessionReady_ = false;
   bool sessionHasTraffic_ = false;
   bool continuationPending_ = false;
+  bool notificationPending_ = false;
   String stripIp_;
   String lanKey_;
   String apiToken_;
@@ -73,6 +106,7 @@ class ApcLan {
   int8_t values_[6] = {-1, -1, -1, -1, -1, -1};
   uint32_t valueAt_[6] = {};
   uint32_t lastRegisterMs_ = 0;
+  uint32_t notificationAt_ = 0;
   uint32_t lastFreshRegisterMs_ = 0;
   uint32_t continuationAt_ = 0;
   uint32_t deferredAt_ = 0;
