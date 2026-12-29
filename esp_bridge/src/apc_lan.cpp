@@ -259,6 +259,7 @@ void ApcLan::handleCommands(WebServer& server) {
   }
   const uint32_t now = millis();
   diagnostics_.fetch(now);
+  connectFailures_ = 0;
   notifyFailures_ = 0;
   keepAliveDue_ = false;
   registrationProgress_ = true;
@@ -466,7 +467,7 @@ void ApcLan::acceptObservation(int index, uint32_t cmdId, uint8_t observed) {
   const bool current = read.matches(cmdId, now) &&
     (read.generation == 0 ? !command.pending() :
      read.generation == command.id && command.phase == ApcDelivery::Awaiting &&
-     command.acknowledged &&
+     (command.acknowledged || command.waitingForAck(now)) &&
      now - command.queuedAt < ApcDelivery::kLifetimeMs);
   if (cmdId && !current) {
     diagnostics_.record(ApcDiagnostics::Ignored, now, index, cmdId, 1);
@@ -482,6 +483,21 @@ void ApcLan::acceptObservation(int index, uint32_t cmdId, uint8_t observed) {
       lastError_ = "";
     } else {
       diagnostics_.record(ApcDiagnostics::Mismatch, now, index, command.id, observed);
+      // A second ON received after delivery can be honored once if a
+      // matching authenticated post-write read proves the outlet is OFF.
+      // A timeout, unsolicited report or stale read never authorizes this.
+      if (!command.acknowledged && command.target && !observed && repeatedOn_[index] &&
+          !usedRepeat_[index] && now - read.issuedAt < ApcRead::kRetryMs) {
+        const uint32_t originalStart = command.queuedAt;
+        usedRepeat_[index] = true;
+        repeatedOn_[index] = false;
+        command.queue(nextRequestId_++, 1, originalStart);
+        diagnostics_.record(ApcDiagnostics::Queued, now, index, command.id, 1);
+        read.finish();
+        values_[index] = -1;
+        notifyDue_ = true;
+        return;
+      }
       // An acknowledged write may still be settling. Without an ACK, do
       // not repeat the Dec 17 burst of reads of the unchanged state.
       if (command.acknowledged && read.attempts < ApcRead::kMaxAttempts) {
@@ -612,7 +628,16 @@ void ApcLan::pollRegistration() {
   diagnostics_.registration(now, now - registrationStarted_, status);
   if (discardResult_) return;
   lastRegisterMs_ = now;
-  if (registeringFresh_) lastFreshRegisterMs_ = now;
+  // A refused/timed-out TCP connect cannot have created a session.
+  // Keep session spacing for POSTs that could actually have reached the strip.
+  if (registeringFresh_) {
+    if (status == -1 && !registrationProgress_ && !sessionReady_) {
+      if (connectFailures_ < 3) ++connectFailures_;
+    } else {
+      connectFailures_ = 0;
+      lastFreshRegisterMs_ = now;
+    }
+  }
   lastRegisterStatus_ = status;
   // A fetch or signed response supersedes the transport result. A bare
   // handshake still needs a notification and does not count as a fetch.
@@ -647,7 +672,9 @@ int ApcLan::nextOperation(uint32_t now, bool& write) const {
     const auto& read = reads_[i];
     const bool readable = read.queued && read.withinLifetime(now) && read.attempts < ApcRead::kMaxAttempts;
     if (command.phase == ApcDelivery::Awaiting)
-      return command.acknowledged && readable && read.generation == command.id &&
+      return (command.acknowledged || (command.waitingForAck(now) &&
+        now - command.sentAt >= kAckProbeMs && !read.attempts)) &&
+        readable && read.generation == command.id &&
         now - command.queuedAt < ApcDelivery::kLifetimeMs ? i : -1;
     if (command.phase == ApcDelivery::Queued && now - command.queuedAt < ApcDelivery::kLifetimeMs &&
         (firstWrite < 0 || now - command.queuedAt > now - deliveries_[firstWrite].queuedAt ||
@@ -696,6 +723,9 @@ void ApcLan::stopBatch(uint32_t now, int failed) {
     (!deliveries_[failed].attempts ? " write not fetched" :
      deliveries_[failed].acknowledged ? " readback failed" : " acknowledgement missing");
   failedAt_ = now;
+  // A real fetch already occurred. New work after the failure pause
+  // should not inherit the throttle for handshakes without a fetch.
+  lastFreshRegisterMs_ = 0;
   coolingDown_ = true;
   notifyDue_ = notificationPending_ = false;
   freshRegistration_ = true;
@@ -728,7 +758,7 @@ void ApcLan::tick() {
   if (!configured_) return;
   const uint32_t now = millis();
   if (coolingDown_) {
-    if (now - failedAt_ < kSessionMs) return;
+    if (now - failedAt_ < kFailurePauseMs) return;
     coolingDown_ = false;
   }
   if (sessionReady_ && now - lastCallbackMs_ >= kSessionMs) {
@@ -796,7 +826,9 @@ void ApcLan::tick() {
   // A failed pickup notification may be retried once on a new connection
   // only while work is still pending. Any fetch consumes the notification.
   const bool retryPickup = notifyFailures_ == 1 && sessionReady_ && !freshRegistration_;
-  const uint32_t interval = retryPickup ? 500 :
+  const uint32_t interval = connectFailures_ ?
+    (connectFailures_ == 1 ? 500 : connectFailures_ == 2 ? 1500 : 3000) :
+    retryPickup ? 500 :
     continuationPending_ ? kFollowMs :
     notifyDue_ && (lastRegisterStatus_ == 202 || registrationProgress_) ? 500 : 10000;
   if (lastRegisterMs_ && sinceRegister < interval) return;
@@ -804,7 +836,8 @@ void ApcLan::tick() {
   continuationPending_ = false;
   // A handshake is distinct from a completed command exchange. Space fresh
   // registrations even when the strip keeps handshaking without fetching.
-  const bool canRekey = !lastFreshRegisterMs_ || now - lastFreshRegisterMs_ >= 30000;
+  const bool canRekey = !lastFreshRegisterMs_ || now - lastFreshRegisterMs_ >=
+    (sessionHasTraffic_ ? 5000u : kSessionMs);
   const bool fresh = freshRegistration_ || !sessionReady_;
   if (fresh) {
     // APC Home registers with notify:0. The strip starts the key exchange;
@@ -819,15 +852,19 @@ void ApcLan::tick() {
 bool ApcLan::queue(const String& name, uint8_t value) {
   const int index = propertyIndex(name);
   if (!configured_ || index < 0 || value > 1) return false;
-  if (coolingDown_ && millis() - failedAt_ < kSessionMs) return false;
+  if (coolingDown_ && millis() - failedAt_ < kFailurePauseMs) return false;
   if (deliveries_[index].pending() && deliveries_[index].target == value &&
       millis() - deliveries_[index].queuedAt < ApcDelivery::kLifetimeMs) {
     diagnostics_.record(ApcDiagnostics::Duplicate, millis(), index, deliveries_[index].id, value);
+    if (value && deliveries_[index].waitingForAck(millis()) &&
+        millis() - deliveries_[index].sentAt >= 2000 && !usedRepeat_[index])
+      repeatedOn_[index] = true;
     return true;
   }
   // A replacement must not race an earlier actuation still waiting for its ACK.
   if (deliveries_[index].waitingForAck(millis())) deferTraffic(ApcDelivery::kAckTimeoutMs);
   deliveries_[index].queue(nextRequestId_++, value, millis());
+  repeatedOn_[index] = usedRepeat_[index] = false;
   diagnostics_.record(ApcDiagnostics::Queued, millis(), index, deliveries_[index].id, value);
   reads_[index] = ApcRead();
   // A previous observation is no longer evidence for this new target.
@@ -899,7 +936,7 @@ void ApcLan::handleApi(WebServer& server) {
     server.send(503, "application/json", "{\"error\":\"APC paused for diagnostics\"}");
     return;
   }
-  if (coolingDown_ && millis() - failedAt_ < kSessionMs) {
+  if (coolingDown_ && millis() - failedAt_ < kFailurePauseMs) {
     server.send(503, "application/json", "{\"error\":\"APC response timeout, retry after cooldown\"}");
     return;
   }

@@ -3,8 +3,9 @@
 ## Unreleased
 
 - Deliver ON or OFF on the first available fetch. Check state after
-  acknowledgement and send each fetched write once. Merge identical
-  pending requests without extending their deadline.
+  acknowledgement or after 2.5 seconds of silence. Only honor a repeat
+  ON after a missing acknowledgement if a fresh reply proves OFF.
+- Retry failed TCP connections after 0.5, 1.5 and then 3 seconds.
 - Shorten the wait for a follow-up fetch to 300 ms. Retry a failed
   notification after 500 ms.
 - Keep a failed maintenance connection from delaying a pending request
@@ -13,8 +14,8 @@
   the strip's callbacks or the hub API.
 - Send one maintenance PUT after a successful exchange. Retire the session
   after 30 seconds without callbacks and start fresh on the next request.
-- Cancel pending controls on a missing write acknowledgement or failed
-  confirmation. During the following 30 seconds, commands
+- Cancel pending controls on failed confirmation. During the following
+  three seconds, commands
   and refreshes return HTTP 503. The bridge never replays cancelled requests.
 
 ## v0.1.1 beta — 2026-11-28

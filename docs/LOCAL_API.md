@@ -30,18 +30,27 @@ fetch. For an idle bridge the first available fetch carries the requested
 ON or OFF, even if the cached state already matches. No status read is
 required first. A fresh session still needs registration and key exchange.
 
-The bridge merges identical pending commands without extending their
-45-second lifetime. It serializes changes across outlets and never resends
-a fetched write. It clears the cached reading, waits for an acknowledgement
-and requests a new reading to confirm the result. After an acknowledgement
-it gives the strip 300 ms to fetch that read before sending a notification.
-A transport failure allows one quick notification retry after 500 ms.
-New session registrations are spaced at least 30 seconds apart.
+The bridge serializes changes across outlets and keeps the original
+45-second deadline. It clears the cached reading and checks the result
+after acknowledgement. If no acknowledgement arrives within 2.5 seconds,
+the bridge can request one reading during the remaining acknowledgement
+window. A signed reply for that read can confirm the result.
 
-If a write receives no acknowledgement within ten seconds or cannot be
-confirmed, the bridge cancels remaining work across the strip. Pending
+Identical pending requests merge. There is one exception for repeated ON.
+If another ON arrives at least two seconds after a write while its
+acknowledgement is missing, and the matching fresh read reports OFF,
+the bridge can issue that second ON once under a new ID. Silence alone
+never causes another write. OFF has no such exception.
+
+TCP connection failures before registration use delays of 0.5, 1.5 and
+then 3 seconds. A registration that reached the strip but produced no
+fetch retains the 30-second limit. After actual traffic, a missing read
+can start a new session after five seconds.
+
+If a write receives neither acknowledgement nor confirmation within ten
+seconds, or readback fails, the bridge cancels remaining work. Pending
 commands become `unconfirmed`. Commands and refreshes return HTTP 503 for
-30 seconds. The bridge drops cancelled requests and does not replay them
+three seconds. The bridge drops cancelled requests and does not replay them
 when the cooldown ends. Some controls in a routine may already have switched.
 Check the actual state before submitting another request.
 

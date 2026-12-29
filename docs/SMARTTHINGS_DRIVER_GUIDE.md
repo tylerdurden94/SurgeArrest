@@ -39,9 +39,10 @@ SmartThings setting. No other driver preferences are exposed in v0.1.0.
 - After an accepted command, the driver checks the cache at 2, 9, 18, 25, and
   46 seconds.
 - Transient hub-to-ESP32 delivery failures get at most three attempts.
-- The ESP32 sends each fetched write once and can retry the state check.
-  Requests expire after 45 seconds. A new target replaces the pending target
-  for the same control.
+- The development firmware checks the result after each write. A repeated
+  ON can cause a second write only under the [recovery conditions](LOCAL_API.md).
+  A hub retry can count as a repeated ON. Requests expire after 45 seconds.
+  A new target replaces the pending target for the same control.
 - Confirmation requires a matching authenticated strip reading.
 
 A reading expires to `null` after **90 seconds** without a fresh observation.

@@ -47,6 +47,11 @@ class ApcLan {
   static constexpr uint32_t kKeepAliveMs = kSessionMs / 3;
   static constexpr uint32_t kFollowMs = 300;
   uint8_t notifyFailures_ = 0;
+  uint8_t connectFailures_ = 0;
+  bool repeatedOn_[6] = {};
+  bool usedRepeat_[6] = {};
+  static constexpr uint32_t kAckProbeMs = 2500;
+  static constexpr uint32_t kFailurePauseMs = 3000;
   bool keepAliveDue_ = false;
   bool registeringKeepAlive_ = false;
   bool coolingDown_ = false;

@@ -205,6 +205,76 @@ int main() {
   }
   puts("PASS: direct ON and OFF on first fetch, duplicate coalescing, ACK then readback");
   // A missing ACK must stop other commands and prevent any replay.
+  // A failed TCP connect sent no registration. Retry the latest request.
+  {
+    ApcLan b;
+    clockMs=100000;
+    b.configured_=b.haveNetworkState_=b.lastNetworkConnected_=true;
+    b.queue("outlet1",1);
+    b.tick();
+    clockMs+=5007;
+    complete(b,-1);
+    clockMs+=499;
+    b.tick();
+    assert(!b.registering_);
+    b.queue("outlet1",0);
+    ++clockMs;
+    b.tick();
+    assert(b.registering_ && b.registeringFresh_);
+    complete(b,-1);
+    clockMs+=1499;
+    b.tick();
+    assert(!b.registering_);
+    b.queue("outlet1",1);
+    ++clockMs;
+    step(b);
+    assert(registrations==3);
+    b.sessionReady_=true;
+    b.freshRegistration_=false;
+    b.handleCommands(server);
+    assert(strstr(packet.text,"\"value\":1") && b.deliveries_[0].id==3);
+    registrations=0;
+  }
+  // Missing ACK, followed by a signed read. Only a separately requested
+  // ON may proceed, and only after the strip explicitly reports OFF.
+  for(int scenario=0;scenario<4;++scenario) {
+    ApcLan b;
+    b.configured_=b.sessionReady_=b.haveNetworkState_=b.lastNetworkConnected_=true;
+    b.freshRegistration_=false;
+    clockMs=200000;
+    b.queue("outlet1",1);
+    b.handleCommands(server);
+    clockMs+=2499;
+    b.tick();
+    assert(!b.registering_);
+    ++clockMs;
+    step(b);
+    assert(registrations==1 && !lastFresh);
+    clockMs+=299;
+    if(scenario!=2) b.queue("outlet1",1);
+    b.handleCommands(server);
+    assert(strstr(packet.text,"property.json?name=outlet1"));
+    b.acceptObservation(0,99,0);
+    assert(b.deliveries_[0].phase==ApcDelivery::Awaiting);
+    if(scenario==3) b.acceptWriteAck(clockMs,1,200);
+    b.acceptObservation(0,1,scenario==0);
+    if(scenario==0) assert(b.deliveries_[0].phase==ApcDelivery::Confirmed);
+    if(scenario==1) {
+      assert(b.deliveries_[0].phase==ApcDelivery::Queued && b.deliveries_[0].id==2);
+      b.handleCommands(server);
+      assert(strstr(packet.text,"\"value\":1"));
+      assert(b.acceptWriteAck(clockMs,1,200)==200 && !b.deliveries_[0].acknowledged);
+      assert(b.acceptWriteAck(clockMs,2,200)==206);
+      b.handleCommands(server);
+      b.acceptObservation(0,2,1);
+      assert(b.deliveries_[0].phase==ApcDelivery::Confirmed);
+    } else {
+      b.handleCommands(server);
+      assert(!strstr(packet.text,"\"properties\""));
+    }
+    registrations=0;
+  }
+  puts("PASS: failed TCP connect, newest intent, dropped ACK, signed recovery and duplicate ON");
   ApcLan silent;
   silent.configured_ = silent.haveNetworkState_ = silent.lastNetworkConnected_ = true;
   silent.sessionReady_ = true;
@@ -393,7 +463,7 @@ int main() {
   bridge.deliveries_[2].sent(clockMs);
   bridge.requestRead(2, 10);
   const int beforeTimeout = registrations;
-  clockMs += 9999; step(bridge);
+  clockMs += 2499; step(bridge);
   assert(registrations == beforeTimeout);
   assert(bridge.nextOperation(clockMs, write) == -1);
   assert(bridge.acceptWriteAck(clockMs, 10, 200) == 206);

@@ -5,8 +5,14 @@
 Host tests exercise the production scheduler and payload builder. They
 verify that the first available fetch carries ON or OFF, including when
 a refresh is outstanding or the cached state matches. The tests also
-cover duplicate requests, missing acknowledgements, late callbacks,
+cover repeated ON after an authenticated OFF reading, TCP connect
+backoff, missing acknowledgements, late callbacks,
 three-load routines, connection failures and session expiry.
+
+In a live SmartThings test after idle expiry, a reference ESP32 running
+the same APC core sent ON in 501 ms and confirmed ON in 1.742 seconds.
+The outlet was already on. The test verified delivery, acknowledgement
+and readback. The recovery paths were exercised in simulation.
 
 A previous build with a pre-switch state check took 31.8 seconds to
 confirm OFF on a reference PH6U4X32W. A second connection failed repeatedly
