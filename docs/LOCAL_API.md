@@ -25,24 +25,20 @@ operation. Strip observations expire after 90 seconds.
 
 ## Command handling in the development firmware
 
-HTTP 202 means the bridge accepted the request. It first reads the requested
-control. An up-to-date matching state completes the request without switching.
-Identical pending requests share one deadline. The bridge clears the old
-reading when it sends a write and requires a fresh observation to confirm it.
+HTTP 202 means the bridge accepted the request. The strip initiates each
+fetch. For an idle bridge the first available fetch carries the requested
+ON or OFF, even if the cached state already matches. No status read is
+required first. A fresh session still needs registration and key exchange.
 
-The strip has six seconds to answer a state check. Once the bridge accepts
-that answer, the strip has six seconds to fetch the corresponding write.
-If the strip does not fetch the next command within 300 ms, the bridge
-sends a notification. A transport failure allows one quick retry.
+The bridge merges identical pending commands without extending their
+45-second lifetime. It serializes changes across outlets and never resends
+a fetched write. It clears the cached reading, waits for an acknowledgement
+and requests a new reading to confirm the result. After an acknowledgement
+it gives the strip 300 ms to fetch that read before sending a notification.
+A transport failure allows one quick notification retry after 500 ms.
+New session registrations are spaced at least 30 seconds apart.
 
-If both TCP connections fail before a write is fetched, the bridge discards
-the check, waits three seconds and requests a fresh reading. This recovery
-is allowed once per command within the original 45-second deadline. The
-bridge skips the write if the new reading already matches the target.
-It never retries a fetched write.
-
-If a state check or its authorization expires, a write receives
-no acknowledgement within ten seconds, or an acknowledged write cannot be
+If a write receives no acknowledgement within ten seconds or cannot be
 confirmed, the bridge cancels remaining work across the strip. Pending
 commands become `unconfirmed`. Commands and refreshes return HTTP 503 for
 30 seconds. The bridge drops cancelled requests and does not replay them

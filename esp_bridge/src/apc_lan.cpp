@@ -138,15 +138,6 @@ bool ApcLan::authorized(WebServer& server) const {
 void ApcLan::clearSession() {
   notifyFailures_ = 0;
   keepAliveDue_ = false;
-  // A handshake between the state read and the fetch invalidates that proof.
-  // Preserve the original write deadline and never requeue a sent write.
-  for (int i = 0; i < 6; ++i) {
-    auto& command = deliveries_[i];
-    if (command.phase == ApcDelivery::Queued && command.checked) {
-      command.checked = false;
-      requestRead(i, command.id);
-    }
-  }
   sessionReady_ = false;
   sessionHasTraffic_ = false;
   continuationPending_ = false;
@@ -474,8 +465,8 @@ void ApcLan::acceptObservation(int index, uint32_t cmdId, uint8_t observed) {
   auto& command = deliveries_[index];
   const bool current = read.matches(cmdId, now) &&
     (read.generation == 0 ? !command.pending() :
-     read.generation == command.id && command.pending() &&
-     (command.phase != ApcDelivery::Queued || now - read.issuedAt < ApcRead::kRetryMs) &&
+     read.generation == command.id && command.phase == ApcDelivery::Awaiting &&
+     command.acknowledged &&
      now - command.queuedAt < ApcDelivery::kLifetimeMs);
   if (cmdId && !current) {
     diagnostics_.record(ApcDiagnostics::Ignored, now, index, cmdId, 1);
@@ -486,17 +477,7 @@ void ApcLan::acceptObservation(int index, uint32_t cmdId, uint8_t observed) {
   diagnostics_.observe(now, index, cmdId, observed);
   if (!current) return;  // Unsolicited reports never authorize power changes.
   keepAliveDue_ = true;
-  if (read.generation && command.phase == ApcDelivery::Queued) {
-    if (observed == command.target) {
-      command.phase = ApcDelivery::Confirmed;
-      lastError_ = "";
-      diagnostics_.record(ApcDiagnostics::AlreadySet, now, index, command.id, observed);
-    } else {
-      command.checked = true;
-      checkedAt_[index] = now;
-      diagnostics_.record(ApcDiagnostics::Checked, now, index, command.id, observed);
-    }
-  } else if (read.generation) {
+  if (read.generation) {
     if (command.confirm(read.generation, observed)) {
       lastError_ = "";
     } else {
@@ -632,7 +613,6 @@ void ApcLan::pollRegistration() {
   if (discardResult_) return;
   lastRegisterMs_ = now;
   if (registeringFresh_) lastFreshRegisterMs_ = now;
-  const bool bothConnectsFailed = notifyFailures_ == 1 && lastRegisterStatus_ == -1 && status == -1;
   lastRegisterStatus_ = status;
   // A fetch or signed response supersedes the transport result. A bare
   // handshake still needs a notification and does not count as a fetch.
@@ -647,21 +627,6 @@ void ApcLan::pollRegistration() {
   }
   if (!registeringFresh_ && status < 0) {
     if (notifyFailures_ < 2) ++notifyFailures_;
-    // No TCP connection on either attempt, hence neither PUT reached the
-    // strip. A fetch resets notifyFailures_ and supersedes this result.
-    // Discard the old authorization before waiting for the link to recover.
-    if (bothConnectsFailed && sessionReady_ && !freshRegistration_) {
-      bool write;
-      const int i = nextOperation(now, write);
-      if (i >= 0 && write && !rechecked_[i] && !deliveries_[i].attempts &&
-          now - deliveries_[i].queuedAt < ApcDelivery::kLifetimeMs - 3000) {
-        rechecked_[i] = true;
-        deliveries_[i].checked = false;
-        reads_[i].request(deliveries_[i].queuedAt, deliveries_[i].id);
-        notifyFailures_ = 0;
-        deferTraffic(3000);
-      }
-    }
     return;
   }
   notifyFailures_ = 0;
@@ -675,7 +640,6 @@ void ApcLan::pollRegistration() {
 int ApcLan::nextOperation(uint32_t now, bool& write) const {
   write = false;
   if (deferMs_ && now - deferredAt_ < deferMs_) return -1;
-  for (const auto& read : reads_) if (read.id) return -1;
   // Finish the issued write and its readback before touching another outlet.
   int firstWrite = -1, firstRead = -1;
   for (int i = 0; i < 6; ++i) {
@@ -690,20 +654,18 @@ int ApcLan::nextOperation(uint32_t now, bool& write) const {
          (command.queuedAt == deliveries_[firstWrite].queuedAt && command.id < deliveries_[firstWrite].id))) firstWrite = i;
     if (firstRead < 0 && readable && !read.generation) firstRead = i;
   }
-  if (firstWrite < 0) return firstRead;
-  const auto& command = deliveries_[firstWrite];
-  const auto& check = reads_[firstWrite];
-  write = command.checked;
-  // A command callback can run just before tick(). Never switch using a
-  // state check which has already run out of time (Dec 22, request 21).
-  if (write) return now - checkedAt_[firstWrite] < ApcRead::kRetryMs ? firstWrite : -1;
-  return check.queued && check.generation == command.id && check.withinLifetime(now) &&
-    check.attempts < ApcRead::kMaxAttempts ? firstWrite : -1;
+  // Give a new command the first available fetch, even during a snapshot.
+  if (firstWrite >= 0) {
+    write = true;
+    return firstWrite;
+  }
+  for (const auto& read : reads_) if (read.id) return -1;
+  return firstRead;
 }
 
 void ApcLan::requestRead(int index, uint32_t generation) {
-  if (generation && deliveries_[index].phase == ApcDelivery::Queued &&
-      deliveries_[index].checked) return;
+  // Refresh cannot turn a queued write into a status request.
+  if (deliveries_[index].phase == ApcDelivery::Queued) return;
   if (reads_[index].active && reads_[index].generation == generation) return;
   reads_[index].request(millis(), generation);
   notifyDue_ = true;
@@ -719,7 +681,6 @@ void ApcLan::refreshStates() {
 void ApcLan::stopBatch(uint32_t now, int failed) {
   // After a missing response, do not open a new session and continue
   // switching other loads in a partially completed routine.
-  const bool hadCheck = deliveries_[failed].checked;
   invalidateRegistration();
   for (int i = 0; i < 6; ++i) {
     auto& command = deliveries_[i];
@@ -727,13 +688,12 @@ void ApcLan::stopBatch(uint32_t now, int failed) {
       diagnostics_.record(i == failed ? ApcDiagnostics::Unconfirmed : ApcDiagnostics::Cancelled,
                           now, i, command.id, command.attempts);
       command.phase = ApcDelivery::Unconfirmed;
-      command.checked = false;
       values_[i] = -1;
     }
     reads_[i].finish();
   }
   lastError_ = String(kNames[failed]) + " request " + String(deliveries_[failed].id) +
-    (!deliveries_[failed].attempts ? (hadCheck ? " write not fetched" : " state check timed out") :
+    (!deliveries_[failed].attempts ? " write not fetched" :
      deliveries_[failed].acknowledged ? " readback failed" : " acknowledgement missing");
   failedAt_ = now;
   coolingDown_ = true;
@@ -779,11 +739,6 @@ void ApcLan::tick() {
   if (deferMs_ && now - deferredAt_ >= deferMs_) deferMs_ = 0;
   for (int i = 0; i < 6; ++i) {
     const auto prior = deliveries_[i].phase;
-    if (prior == ApcDelivery::Queued && deliveries_[i].checked &&
-        now - checkedAt_[i] >= ApcRead::kRetryMs) {
-      stopBatch(now, i);
-      return;
-    }
     if (prior == ApcDelivery::Awaiting &&
         ((!deliveries_[i].acknowledged && !deliveries_[i].waitingForAck(now)) ||
          !reads_[i].active || now - deliveries_[i].queuedAt >= ApcDelivery::kLifetimeMs)) {
@@ -791,8 +746,6 @@ void ApcLan::tick() {
       return;
     }
     deliveries_[i].tick(now);
-    if (prior == ApcDelivery::Queued && !deliveries_[i].checked && !reads_[i].active)
-      deliveries_[i].phase = ApcDelivery::Unconfirmed;
     if (prior != deliveries_[i].phase && deliveries_[i].phase == ApcDelivery::Unconfirmed) {
       lastError_ = String(kNames[i]) + " request " + String(deliveries_[i].id) + " unconfirmed";
       diagnostics_.record(ApcDiagnostics::Unconfirmed, now, i, deliveries_[i].id, deliveries_[i].attempts);
@@ -805,12 +758,6 @@ void ApcLan::tick() {
   for (int i = 0; i < 6; ++i) {
     const auto progress = reads_[i].tick(now);
     if (progress == ApcRead::Retry) {
-      if (deliveries_[i].phase == ApcDelivery::Queued &&
-          reads_[i].generation == deliveries_[i].id) {
-        diagnostics_.record(ApcDiagnostics::ReadRejected, now, i, reads_[i].generation, 408);
-        stopBatch(now, i);
-        return;
-      }
       freshRegistration_ = true;
       notifyDue_ = true;
       diagnostics_.record(ApcDiagnostics::RetrySession, now, i, reads_[i].generation);
@@ -839,7 +786,7 @@ void ApcLan::tick() {
   // Registration acceptance and a key exchange do not mean that the strip
   // fetched work. Wait for the fetch before notifying again or re-keying.
   if (notificationPending_) {
-    if (write || now - notificationAt_ < 5000) return;
+    if (now - notificationAt_ < 5000) return;
     notificationPending_ = false;
     freshRegistration_ = true;
     notifyDue_ = true;
@@ -848,9 +795,7 @@ void ApcLan::tick() {
   const uint32_t sinceCallback = now - lastCallbackMs_;
   // A failed pickup notification may be retried once on a new connection
   // only while work is still pending. Any fetch consumes the notification.
-  const bool rechecking = !write && rechecked_[operation] && !notifyFailures_ &&
-    deliveries_[operation].phase == ApcDelivery::Queued;
-  const bool retryPickup = (notifyFailures_ == 1 || rechecking) && sessionReady_ && !freshRegistration_;
+  const bool retryPickup = notifyFailures_ == 1 && sessionReady_ && !freshRegistration_;
   const uint32_t interval = retryPickup ? 500 :
     continuationPending_ ? kFollowMs :
     notifyDue_ && (lastRegisterStatus_ == 202 || registrationProgress_) ? 500 : 10000;
@@ -883,10 +828,8 @@ bool ApcLan::queue(const String& name, uint8_t value) {
   // A replacement must not race an earlier actuation still waiting for its ACK.
   if (deliveries_[index].waitingForAck(millis())) deferTraffic(ApcDelivery::kAckTimeoutMs);
   deliveries_[index].queue(nextRequestId_++, value, millis());
-  rechecked_[index] = false;
   diagnostics_.record(ApcDiagnostics::Queued, millis(), index, deliveries_[index].id, value);
   reads_[index] = ApcRead();
-  requestRead(index, deliveries_[index].id);
   // A previous observation is no longer evidence for this new target.
   values_[index] = -1;
   notifyDue_ = true;

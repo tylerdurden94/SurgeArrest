@@ -2,21 +2,17 @@
 
 ## Current source
 
-The current APC core was tested on a reference PH6U4X32W using a different
-ESP32 wrapper. All six startup reads completed. After session expiry, a
-state check timed out and the bridge cancelled the request with zero
-writes. A separate read confirmed the outlet was still on.
+Host tests exercise the production scheduler and payload builder. They
+verify that the first available fetch carries ON or OFF, including when
+a refresh is outstanding or the cached state matches. The tests also
+cover duplicate requests, missing acknowledgements, late callbacks,
+three-load routines, connection failures and session expiry.
 
-In a subsequent live cycle the bridge recovered from two failed TCP
-connections, obtained a new state check, and switched one outlet off
-and back on. Each transition had one write, an acknowledgement and a
-matching readback. OFF took 31.8 seconds and ON took 1.4 seconds from
-request to confirmation. An idle maintenance connection later failed.
-Intermittent connection delays and missing responses remain unresolved.
-
-Host tests simulate switching three loads in both directions, repeated
-connection failures, stale responses, cancellation, cooldown and session
-expiry. A complete physical installation of this standalone build and
+A previous build with a pre-switch state check took 31.8 seconds to
+confirm OFF on a reference PH6U4X32W. A second connection failed repeatedly
+after the initial reading. The current code removes that round trip.
+Intermittent connection failures can still delay commands. Physical
+switching with this revision, a complete standalone installation and
 multi-day reliability remain unverified.
 
 ## v0.1.0 beta checks completed on October 23, 2026

@@ -165,146 +165,46 @@ int main() {
     registrations=0;
     puts("PASS: registration framing, connect failure, short write, early close, malformed HTTP, response timeout");
   }
-  // A state check returned after 48 ms. The old three-second delay and
-  // five-second connect outlasted the guard before a write could be fetched.
-  {
+  WebServer strip;
+  WebServer server;
+  // The very first fetch must carry the requested write, even if a
+  // startup read is outstanding or the cache already matches the target.
+  for (int target=0; target<=1; ++target) {
     ApcLan b;
-    WebServer server;
     b.configured_ = b.haveNetworkState_ = b.lastNetworkConnected_ = b.sessionReady_ = true;
     b.freshRegistration_ = false;
-    clockMs = 10000;
-    b.queue("outlet1", 0);
+    clockMs = 100000;
+    b.requestRead(1,0);
     b.handleCommands(server);
-    clockMs += 48;
-    b.lastCallbackMs_ = clockMs;
-    b.acceptObservation(0, 1, 1);
-    assert(b.continuationStatus(clockMs) == 206);
-    clockMs += 299;
-    b.tick();
-    assert(!b.registering_);
-    ++clockMs;
-    b.tick();
-    assert(b.registering_ && !b.registeringFresh_);
-    clockMs += 1500;
-    complete(b, -1);
-    clockMs += 500;
-    b.tick();
-    assert(b.registering_ && !b.registeringFresh_);
-    clockMs += 455;
+    assert(b.reads_[1].id == 1);
+    b.values_[0] = target;
+    assert(b.queue("outlet1",target));
+    b.refreshStates();
+    assert(!b.reads_[0].active);
+    b.clearSession();
+    b.sessionReady_ = true;
+    b.queue("outlet1",target);
     b.handleCommands(server);
-    complete(b, -11); // a fetch beats a late transport error
-    assert(b.deliveries_[0].attempts == 1);
-    clockMs += 658;
-    b.lastCallbackMs_ = clockMs;
-    assert(b.acceptWriteAck(clockMs, 1, 200) == 206);
-    clockMs += 300;
-    step(b);
-    assert(registrations == 3 && !lastFresh);
-    b.handleCommands(server);
-    b.acceptObservation(0, 2, 0);
-    assert(b.deliveries_[0].phase == ApcDelivery::Confirmed);
-    assert(b.deliveries_[0].attempts == 1 && b.values_[0] == 0);
-    registrations = 0;
-  }
-  // Replay two connection failures before the strip has fetched a write.
-  for (int scenario=0; scenario<4; ++scenario) {
-    ApcLan b;
-    WebServer server;
-    b.configured_ = b.haveNetworkState_ = b.lastNetworkConnected_ = b.sessionReady_ = true;
-    b.freshRegistration_ = false;
-    clockMs = 242008;
-    b.queue("outlet1", 0);
-    clockMs += 205;
-    b.handleCommands(server);
-    clockMs += 40;
-    b.lastCallbackMs_ = clockMs;
-    b.acceptObservation(0, 1, 1);
-    auto missBoth = [&] {
-      assert(b.continuationStatus(clockMs) == 206);
-      clockMs += 301;
-      b.tick();
-      clockMs += 1509;
-      complete(b, -1);
-      clockMs += 502;
-      b.tick();
-      clockMs += 1509;
-      complete(b, -1);
-    };
-    missBoth();
-    assert(!b.deliveries_[0].checked && b.deliveries_[0].pending());
-    assert(b.reads_[0].queued && b.reads_[0].generation == 1);
-    assert(!b.deliveries_[0].attempts);
+    assert(strstr(packet.text,"\"properties\"") && strstr(packet.text,"outlet1"));
+    assert(strstr(packet.text,target ? "\"value\":1" : "\"value\":0"));
+    assert(b.values_[0]==-1 && b.deliveries_[0].attempts==1);
+    b.queue("outlet1",target);
     b.handleCommands(server);
     assert(strstr(packet.text,"\"data\":{}"));
-    if (scenario == 3) {
-      clockMs = 242008 + 45000;
-      b.tick();
-      assert(!b.deliveries_[0].pending() && !b.deliveries_[0].attempts);
-      continue;
-    }
-    clockMs += 3000;
-    step(b);
-    assert(!lastFresh && !lastKeepAlive && b.notificationPending_);
+    b.acceptObservation(0,1,target);
+    assert(b.deliveries_[0].waitingForAck(clockMs));
+    assert(b.acceptWriteAck(clockMs,1,200)==206);
     b.handleCommands(server);
-    assert(strstr(packet.text,"property.json") && b.reads_[0].id == 2);
-    b.acceptObservation(0, 1, 1);  // late result from the first check
-    assert(!b.deliveries_[0].checked && !b.deliveries_[0].attempts);
-    clockMs += 50;
-    b.lastCallbackMs_ = clockMs;
-    b.acceptObservation(0, 2, scenario == 1 ? 0 : 1);
-    if (scenario == 0) {
-      b.handleCommands(server);
-      assert(b.deliveries_[0].attempts == 1);
-      b.acceptWriteAck(clockMs, 1, 200);
-      b.handleCommands(server);
-      b.acceptObservation(0, 3, 0);
-      assert(b.deliveries_[0].phase == ApcDelivery::Confirmed);
-    } else if (scenario == 1) {
-      assert(b.deliveries_[0].phase == ApcDelivery::Confirmed && !b.deliveries_[0].attempts);
-    } else {
-      b.queue("outlet1", 0);
-      missBoth();
-      clockMs += 2180;
-      step(b);
-      assert(!b.deliveries_[0].pending() && !b.deliveries_[0].attempts);
-    }
-    assert(b.deliveries_[0].queuedAt == 242008);
+    assert(strstr(packet.text,"property.json?name=outlet1"));
+    b.acceptObservation(0,b.reads_[0].id,target);
+    assert(b.deliveries_[0].phase==ApcDelivery::Confirmed && b.deliveries_[0].attempts==1);
+    // Even a new explicit request for the same state must get a write.
+    b.queue("outlet1",target);
+    b.handleCommands(server);
+    assert(strstr(packet.text,"\"properties\"") && b.deliveries_[0].id==2);
   }
-  registrations = 0;
-  puts("PASS: two failed connects require a new reading, at most once, within the original lifetime");
-  // A lost preflight response must not cause an automatic session
-  // replacement followed by a power write, even if the hub sent a duplicate.
-  ApcLan lost;
-  WebServer strip;
-  lost.configured_ = lost.haveNetworkState_ = lost.lastNetworkConnected_ = true;
-  lost.sessionReady_ = true;
-  lost.freshRegistration_ = false;
-  clockMs = 1000;
-  lost.queue("outlet1", 1);
-  lost.handleCommands(strip);
-  clockMs += 3597;
-  lost.queue("outlet1", 1);
-  clockMs += 2406;
-  step(lost);
-  assert(!lost.deliveries_[0].pending() && !lost.deliveries_[0].attempts);
-  assert(registrations == 0 && !lost.reads_[0].active);
-  lost.acceptObservation(0, 1, 0);
-  assert(!lost.deliveries_[0].checked);
-  ApcLan stale;
-  stale.configured_ = stale.haveNetworkState_ = stale.lastNetworkConnected_ = true;
-  stale.sessionReady_ = true;
-  stale.freshRegistration_ = false;
-  stale.queue("outlet1", 1);
-  stale.handleCommands(strip);
-  clockMs += 35;
-  stale.acceptObservation(0, 1, 0);
-  clockMs += 10819;  // Fetch after transport timeout, before main loop
-  stale.handleCommands(strip);
-  assert(strstr(packet.text, "\"data\":{}") && !stale.deliveries_[0].attempts);
-  step(stale);
-  assert(!stale.deliveries_[0].pending() && !registrations);
-  // No notify, registration or other queued write
-  // after a missing ACK. An unsolicited fetch cannot bypass the timeout.
+  puts("PASS: direct ON and OFF on first fetch, duplicate coalescing, ACK then readback");
+  // A missing ACK must stop other commands and prevent any replay.
   ApcLan silent;
   silent.configured_ = silent.haveNetworkState_ = silent.lastNetworkConnected_ = true;
   silent.sessionReady_ = true;
@@ -312,7 +212,6 @@ int main() {
   silent.queue("outlet1", 1);
   silent.queue("outlet3", 1);
   silent.handleCommands(strip);
-  silent.acceptObservation(0, 1, 0);
   silent.handleCommands(strip);
   assert(silent.deliveries_[0].attempts == 1);
   clockMs += 10000;
@@ -359,173 +258,43 @@ int main() {
   assert(registrations == atIdle);
   bool write;
   assert(bridge.nextOperation(clockMs, write) == -1);
-  // The first request after 10 hours idle must fetch
-  // outlet 1's state before it can change power, even after a key exchange.
-  ApcLan morning;
-  morning.configured_ = morning.haveNetworkState_ = morning.lastNetworkConnected_ = true;
-  morning.sessionReady_ = true;
-  morning.freshRegistration_ = false;
-  morning.nextRequestId_ = 40;
-  clockMs += 36779000;
-  morning.queue("outlet1", 1);
-  clockMs += 4906;
-  assert(morning.nextOperation(clockMs, write) == 0 && !write);
-  morning.reads_[0].sent(38, clockMs);
-  morning.acceptObservation(0, 0, 0);  // unsolicited
-  morning.acceptObservation(0, 37, 0); // stale
-  assert(morning.nextOperation(clockMs, write) == -1);
-  morning.acceptObservation(0, 38, 0);
-  assert(morning.nextOperation(clockMs, write) == 0 && write);
-  morning.clearSession();
-  morning.sessionReady_ = true;
-  assert(morning.nextOperation(clockMs, write) == 0 && !write);
-  morning.reads_[0].sent(39, clockMs);
-  morning.acceptObservation(0, 39, 0);
-  assert(morning.nextOperation(clockMs, write) == 0 && write);
-  morning.deliveries_[0].sent(clockMs);
-  morning.requestRead(0, 40);
-  clockMs += 9999;
-  assert(morning.nextOperation(clockMs, write) == -1);
-  clockMs += 3033; // no acknowledgement, no follow-up notification
-  assert(morning.nextOperation(clockMs, write) == -1);
-  const int quiet = registrations;
-  step(morning);
-  assert(morning.deliveries_[0].phase == ApcDelivery::Unconfirmed &&
-         morning.deliveries_[0].attempts == 1 && !morning.reads_[0].active);
-  // Another ON cannot immediately repeat an unacknowledged actuation.
-  clockMs += 2170;
-  assert(!morning.queue("outlet1", 1));
-  step(morning);
-  assert(morning.nextOperation(clockMs, write) == -1 && registrations == quiet);
-  clockMs += 27830;
-  assert(morning.queue("outlet1", 1));
-  step(morning);
-  assert(registrations == quiet + 1 && lastFresh);
-  morning.sessionReady_ = true;
-  morning.freshRegistration_ = false;
-  assert(morning.nextOperation(clockMs, write) == 0 && !write);
-  morning.reads_[0].sent(41, clockMs);
-  morning.acceptObservation(0, 41, 1);
-  assert(morning.deliveries_[0].phase == ApcDelivery::Confirmed &&
-         morning.deliveries_[0].attempts == 0);
-  // Two automations issue OFF before and during the write. A delayed
-  // duplicate after completion must verify the state without switching again.
-  morning.queue("outlet1", 0);
-  morning.reads_[0].sent(42, clockMs);
-  clockMs += 10;
-  morning.queue("outlet1", 0);
-  assert(morning.deliveries_[0].id == 42 && morning.reads_[0].id == 42);
-  morning.acceptObservation(0, 42, 1);
-  assert(morning.nextOperation(clockMs, write) == 0 && write);
-  morning.deliveries_[0].sent(clockMs);
-  morning.requestRead(0, 42);
-  morning.queue("outlet1", 0);
-  assert(morning.acceptWriteAck(clockMs, 42, 200) == 206);
-  morning.reads_[0].sent(43, clockMs);
-  morning.acceptObservation(0, 43, 0);
-  assert(morning.deliveries_[0].phase == ApcDelivery::Confirmed &&
-         morning.deliveries_[0].attempts == 1);
-  morning.queue("outlet1", 0);
-  assert(morning.nextOperation(clockMs, write) == 0 && !write);
-  morning.reads_[0].sent(44, clockMs);
-  morning.acceptObservation(0, 44, 0);
-  assert(morning.deliveries_[0].phase == ApcDelivery::Confirmed &&
-         morning.deliveries_[0].attempts == 0);
-  morning.queue("outlet1", 1);
-  morning.reads_[0].sent(45, clockMs);
-  morning.queue("outlet1", 0);
-  morning.acceptObservation(0, 45, 1);  // replaced request
-  assert(morning.nextOperation(clockMs, write) == 0 && !write);
-  morning.reads_[0].sent(46, clockMs);
-  morning.readRejected(46, 400);
-  step(morning);
-  assert(morning.deliveries_[0].phase == ApcDelivery::Unconfirmed &&
-         morning.deliveries_[0].attempts == 0);
-  // Exercise the actual outgoing payload builder and transitions with a
-  // fake encryption boundary. Only one write for two simultaneous OFFs.
-  ApcLan wire;
-  WebServer server;
-  wire.configured_ = wire.sessionReady_ = true;
-  wire.queue("outlet1", 0);
-  wire.handleCommands(server);
-  assert(strstr(packet.text, "property.json?name=outlet1") && !strstr(packet.text, "properties"));
-  wire.queue("outlet1", 0);
-  wire.acceptObservation(0, 1, 1);
-  assert(wire.values_[0] == 1);
-  wire.handleCommands(server);
-  // Physical switching can succeed without an ACK or readback.
-  assert(wire.values_[0] == -1 && "pre-write state survived the write");
-  assert(strstr(packet.text, "\"properties\"") && strstr(packet.text, "\"value\":0"));
-  wire.handleCommands(server);
-  assert(strstr(packet.text, "\"data\":{}"));
-  assert(wire.acceptWriteAck(clockMs, 1, 200) == 206);
-  wire.handleCommands(server);
-  assert(strstr(packet.text, "property.json?name=outlet1"));
-  wire.acceptObservation(0, 2, 0);
-  assert(wire.deliveries_[0].phase == ApcDelivery::Confirmed && wire.deliveries_[0].attempts == 1);
-  wire.queue("outlet1", 0);
-  wire.handleCommands(server);
-  wire.acceptObservation(0, 3, 0);
-  wire.handleCommands(server);
-  assert(strstr(packet.text, "\"data\":{}") && wire.deliveries_[0].attempts == 0);
-  // Keep the HTTP registration outstanding for 7.278 seconds.
-  // A signed read arrives before POST completion, then a power fetch
-  // arrives before PUT completion. Neither result can undo newer traffic.
+  // First fetch after a long idle. Late transport completion must not
+  // invalidate a write that was already fetched during registration.
   ApcLan slow;
   slow.configured_ = slow.haveNetworkState_ = slow.lastNetworkConnected_ = true;
-  slow.diagnostics_.begin(3, 1, clockMs, 100000);
-  slow.queue("outlet1", 1);
+  clockMs += 36000000;
+  slow.queue("outlet1",1);
   slow.tick();
-  assert(slow.registering_ && slow.mailbox_.jobs->full && !slow.sessionReady_);
-  clockMs += 200;
-  slow.sessionReady_ = true;
-  slow.freshRegistration_ = false;
-  slow.lastCallbackMs_ = clockMs;
-  slow.diagnostics_.keyExchange(clockMs);
-  slow.tick();
-  for (int i = 0; i < 70; ++i) {
-    clockMs += 100;
-    if (i == 39) {
-      slow.lastCallbackMs_ = clockMs;
-      slow.handleCommands(server);
-      slow.acceptObservation(0, 1, 0);
-      assert(slow.continuationStatus(clockMs) == 206);
-    }
-    slow.tick();
-    assert(slow.registering_ && slow.mailbox_.jobs->full);
-  }
-  clockMs += 78;
-  complete(slow);
-  assert(slow.diagnostics_.data().lastRegistrationDurationMs == 7278);
-  assert(slow.diagnostics_.data().maxLoopGapMs <= 200);
-  assert(slow.sessionReady_ && slow.deliveries_[0].checked);
-  clockMs += 500;
-  slow.tick();
-  assert(slow.registering_ && !slow.registeringFresh_);
-  clockMs += 200;
+  assert(slow.registering_ && slow.registeringFresh_);
+  clockMs += 450;
+  slow.sessionReady_=true;
+  slow.freshRegistration_=false;
   slow.handleCommands(server);
-  assert(slow.values_[0] == -1 && slow.deliveries_[0].attempts == 1);
-  slow.queue("outlet1", 1);
-  clockMs += 4334;
-  complete(slow, -11);
-  assert(!slow.notificationPending_ && !slow.freshRegistration_);
-  // A load may switch ON without an ACK or readback. Neither the
-  // pre-write OFF nor the requested ON is a valid current observation.
-  clockMs += 45000;
+  assert(strstr(packet.text,"\"properties\"") && slow.deliveries_[0].attempts==1);
+  clockMs += 6828;
+  complete(slow,-11);
+  assert(slow.sessionReady_ && !slow.notificationPending_ && !slow.freshRegistration_);
+  slow.queue("outlet1",1);
+  clockMs+=3172;
+  step(slow);
+  assert(slow.deliveries_[0].phase==ApcDelivery::Unconfirmed && slow.values_[0]==-1);
+  assert(!slow.queue("outlet1",1));
+  clockMs+=30000;
   slow.tick();
-  assert(slow.deliveries_[0].phase == ApcDelivery::Unconfirmed);
-  assert(slow.values_[0] == -1 && slow.deliveries_[0].attempts == 1);
-  assert(!slow.sessionReady_);
-  clockMs += 30000;
-  step(slow);
-  slow.requestRead(0, 0);
-  step(slow);
-  assert(lastFresh);
+  assert(slow.queue("outlet1",1));
+  slow.queue("outlet1",0);
   slow.sessionReady_ = true;
-  slow.freshRegistration_ = false;
   slow.handleCommands(server);
-  slow.acceptObservation(0, 2, 1);
-  assert(slow.values_[0] == 1 && slow.deliveries_[0].attempts == 1);
+  assert(strstr(packet.text,"\"value\":0") && slow.deliveries_[0].attempts==1);
+  assert(slow.acceptWriteAck(clockMs,3,200)==206);
+  slow.handleCommands(server);
+  slow.acceptObservation(0,slow.reads_[0].id,1);
+  assert(slow.deliveries_[0].phase==ApcDelivery::Awaiting);
+  clockMs+=2000;
+  slow.handleCommands(server);
+  assert(strstr(packet.text,"property.json?name="));
+  slow.acceptObservation(0,slow.reads_[0].id,0);
+  assert(slow.deliveries_[0].phase==ApcDelivery::Confirmed && slow.deliveries_[0].attempts==1);
   // A PUT that completes after a fetch must not arm a stale notification.
   ApcLan late;
   late.configured_ = late.haveNetworkState_ = late.lastNetworkConnected_ = true;
@@ -534,6 +303,8 @@ int main() {
   late.freshRegistration_ = false;
   late.queue("outlet1", 1);
   late.tick();
+  late.handleCommands(server);
+  assert(late.acceptWriteAck(clockMs,1,200)==206);
   late.handleCommands(server);
   late.acceptObservation(0, 1, 1);
   complete(late);
@@ -583,15 +354,12 @@ int main() {
   step(bridge);
   assert(!lastFresh && bridge.sessionReady_ && bridge.notificationPending_);
   bridge.notificationPending_ = false;
-  assert(bridge.nextOperation(clockMs, write) == 4 && !write);
-  bridge.reads_[4].sent(16, clockMs);
-  bridge.acceptObservation(4, 16, 0);
   assert(bridge.nextOperation(clockMs, write) == 4 && write);
   bridge.deliveries_[4].sent(clockMs);
   bridge.requestRead(4, 9);
   clockMs += 65;
   assert(bridge.nextOperation(clockMs, write) == -1);
-  clockMs += 943;  // No early notification during the ACK wait.
+  clockMs += 943;  // No notification while awaiting an ACK.
   const int beforeAck = registrations;
   step(bridge);
   assert(registrations == beforeAck);
@@ -621,9 +389,6 @@ int main() {
   bridge.reads_[4].sent(19, clockMs);
   assert(bridge.deliveries_[4].confirm(9, 1));
   bridge.reads_[4].finish();
-  assert(bridge.nextOperation(clockMs, write) == 2 && !write);
-  bridge.reads_[2].sent(20, clockMs);
-  bridge.acceptObservation(2, 20, 0);
   assert(bridge.nextOperation(clockMs, write) == 2 && write);
   bridge.deliveries_[2].sent(clockMs);
   bridge.requestRead(2, 10);
@@ -645,14 +410,11 @@ int main() {
   assert(bridge.deliveries_[2].attempts == 1);
   assert(bridge.nextOperation(clockMs, write) == -1);
   // Exhausted readback on a busy strip stops this routine. A new
-  // explicit command after cooldown must establish its own state.
+  // explicit command after cooldown goes straight to the strip.
   assert(!bridge.deliveries_[3].pending() && !bridge.deliveries_[3].attempts);
   clockMs += 30000;
   step(bridge);
   assert(bridge.queue("usb_charger1", 1));
-  assert(bridge.nextOperation(clockMs, write) == 3 && !write);
-  bridge.reads_[3].sent(24, clockMs);
-  bridge.acceptObservation(3, 24, 0);
   assert(bridge.nextOperation(clockMs, write) == 3 && write);
   // A duplicate target cannot extend a live deadline or cause another write.
   bridge.queue(String("outlet2"), 1);
@@ -666,8 +428,7 @@ int main() {
   assert(bridge.nextOperation(clockMs, write) == -1);
   step(bridge);
   assert(!bridge.deliveries_[1].pending() && !bridge.deliveries_[3].pending());
-  // The checked but never fetched write is stale. Let its cooldown end
-  // before exercising a separate, read-only retry.
+  // Expired commands cannot interfere with a separate refresh.
   clockMs += 30000;
   step(bridge);
   // A missing read callback can re-key to retry the read, with no write replay.
@@ -773,7 +534,7 @@ int main() {
       clockMs += 500;
     }
     for (int i = 2; i <= 4; ++i) {
-      for (int phase = 0; phase < 3; ++phase) {
+      for (int phase = 1; phase < 3; ++phase) {
         const int count = registrations;
         step(routine);
         assert(registrations == count + 1 && !lastFresh && !lastKeepAlive);
@@ -787,7 +548,7 @@ int main() {
           assert(routine.acceptWriteAck(clockMs, routine.deliveries_[i].id, 200) == 206);
         } else {
           assert(strstr(packet.text, "property.json?name="));
-          routine.acceptObservation(i, routine.reads_[i].id, phase == 0 ? 1-target : target);
+          routine.acceptObservation(i, routine.reads_[i].id, target);
           assert(routine.continuationStatus(clockMs) == (phase == 2 && i == 4 ? 200 : 206));
         }
         clockMs += 3000;
@@ -817,8 +578,10 @@ int main() {
   step(overlap);
   assert(registrations == priorCount + 1 && !lastKeepAlive && !lastFresh);
   overlap.handleCommands(server);
+  assert(overlap.acceptWriteAck(clockMs,1,200)==206);
+  overlap.handleCommands(server);
   overlap.acceptObservation(0,1,1);
-  assert(overlap.deliveries_[0].phase==ApcDelivery::Confirmed && !overlap.deliveries_[0].attempts);
+  assert(overlap.deliveries_[0].phase==ApcDelivery::Confirmed && overlap.deliveries_[0].attempts==1);
   puts("PASS: maintenance timeout cannot delay a concurrent command until re-registration");
   const int beforeQuiet = registrations;
   clockMs += 60000;
@@ -829,7 +592,7 @@ int main() {
   bridge.haveNetworkState_ = true; bridge.lastNetworkConnected_ = false;
   clockMs += 1000; step(bridge);
   for (const auto& read : bridge.reads_) assert(read.active && read.queued);
-  puts("PASS: preflight timeout and freshness, missing ACK, batch stop, cooldown, idle expiry, one quiet PUT, rollover, fresh POST, duplicates, no replay, reconnect");
+  puts("PASS: direct delivery, missing ACK, batch stop, cooldown, idle expiry, one quiet PUT, rollover, fresh POST, duplicates, no replay, reconnect");
   return 0;
 }
 '''

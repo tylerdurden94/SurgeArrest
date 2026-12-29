@@ -2,19 +2,19 @@
 
 ## Unreleased
 
+- Deliver ON or OFF on the first available fetch. Check state after
+  acknowledgement and send each fetched write once. Merge identical
+  pending requests without extending their deadline.
 - Shorten the wait for a follow-up fetch to 300 ms. Retry a failed
-  notification once. If both connections fail before a write is fetched,
-  require a fresh state check within the original command deadline.
+  notification after 500 ms.
 - Keep a failed maintenance connection from delaying a pending request
   until the next session.
 - Run LAN registration in a separate task so slow requests no longer block
   the strip's callbacks or the hub API.
-- Check the current state before switching. Merge duplicate requests, skip
-  redundant writes and clear the old reading when sending a write.
 - Send one maintenance PUT after a successful exchange. Retire the session
   after 30 seconds without callbacks and start fresh on the next request.
-- Cancel pending controls on a timed-out state check, missing acknowledgement
-  or failed write confirmation. During the following 30 seconds, commands
+- Cancel pending controls on a missing write acknowledgement or failed
+  confirmation. During the following 30 seconds, commands
   and refreshes return HTTP 503. The bridge never replays cancelled requests.
 
 ## v0.1.1 beta — 2026-11-28

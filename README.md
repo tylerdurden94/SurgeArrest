@@ -65,9 +65,8 @@ modification to the surge protector is needed. Keep its normal load ratings.
 
 ## Downloads and installation
 
-The current source (`surgearrest-0.1.2-dev`) adds session expiry, a state
-check before switching, one recheck after two failed connections, and
-a cooldown after missing replies. See the
+The current source (`surgearrest-0.1.2-dev`) sends ON or OFF at the first
+available fetch, checks state afterward and expires idle sessions. See the
 [change log](CHANGELOG.md) and [timeout behavior](docs/LOCAL_API.md).
 These changes require a source build and are absent from the v0.1.1 downloads.
 
