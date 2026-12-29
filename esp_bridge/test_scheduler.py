@@ -89,25 +89,46 @@ bool ApcLan::encryptAndSign(const String& plain, String&, String&) {
   packet = plain;
   return true;
 }
-struct WiFiClient {};
-struct HTTPClient {
-  void setConnectTimeout(int) {}
-  void setTimeout(int) {}
-  bool begin(WiFiClient&, const String&) { return true; }
-  void addHeader(const char*, const char*) {}
-  void end() {}
-  int POST(const String& body) { return record(body, true); }
-  int PUT(const String& body) { return record(body, false); }
-  int record(const String& body, bool fresh) {
-    lastKeepAlive = !fresh && strstr(body.text, "\"notify\":0");
-    const String expected = fresh || lastKeepAlive
+void delay(unsigned ms) { clockMs += ms; }
+struct IPAddress { bool fromString(const char*) { return true; } };
+struct WiFiClient {
+  char reply[96] = {};
+  unsigned pos=0;
+  int connectMs=0;
+  bool connect(IPAddress, int port, int timeout) {
+    assert(port == 80);
+    connectMs=timeout;
+    ++registrations;
+    return responseCode != -1;
+  }
+  void setNoDelay(bool value) { assert(value); }
+  size_t write(const uint8_t* data,size_t size) {
+    const char* s=reinterpret_cast<const char*>(data);
+    const bool fresh=!strncmp(s,"POST ",5);
+    assert(connectMs==(fresh ? 5000 : 1500));
+    assert(pos==0 && size==strlen(s));
+    const char* split=strstr(s,"\r\n\r\n");
+    assert(split && strstr(s,"\r\nConnection: close\r\n"));
+    assert(strstr(s, fresh ? "POST /local_reg.json HTTP/1.1\r\n" : "PUT /local_reg.json HTTP/1.1\r\n")==s);
+    assert(strstr(s,"\r\nContent-Type: application/json\r\n"));
+    size_t length=0;
+    const char* header=strstr(s,"Content-Length:");
+    assert(header && sscanf(header,"Content-Length: %zu",&length)==1 && length==strlen(split+4));
+    lastKeepAlive = !fresh && strstr(split+4, "\"notify\":0");
+    const char* expected = fresh || lastKeepAlive
       ? "{\"local_reg\":{\"uri\":\"/local_lan\",\"notify\":0,\"ip\":\"192.0.2.10\",\"port\":8080}}"
       : "{\"local_reg\":{\"uri\":\"/local_lan\",\"notify\":1,\"ip\":\"192.0.2.10\",\"port\":8080}}";
-    assert(body == expected);
-    ++registrations;
+    assert(!strcmp(split+4,expected));
     lastFresh = fresh;
-    return responseCode;
+    if(responseCode == -3) return size-1;
+    if(responseCode == -7) strcpy(reply,"HTTP/1.1 2020 Bad\r\n\r\n");
+    if(responseCode > 0) snprintf(reply,sizeof(reply),"HTTP/1.1 %d Response\r\nContent-Length: 0\r\n\r\n",responseCode);
+    return size;
   }
+  int available() { return reply[pos]!=0; }
+  bool connected() { return responseCode!=-5; }
+  int read() { return reply[pos++]; }
+  void stop() {}
 };
 void ApcLan::captureIncident(ApcDiagnostics::Reason) { incidentAvailable_ = true; }
 '''
@@ -129,6 +150,128 @@ void step(ApcLan& b) {
   if (b.registering_) complete(b);
 }
 int main() {
+  {
+    ApcLan::Registration job{};
+    strcpy(job.strip,"192.0.2.30");
+    WiFi.localIP().toString().toCharArray(job.local,sizeof(job.local));
+    const int cases[] = {202,503,-1,-3,-5,-7,-11};
+    for (int result : cases) {
+      responseCode=result;
+      const auto started=clockMs;
+      assert(ApcLan::sendRegistration(job)==result);
+      if(result==-11) assert(clockMs-started==2300);
+    }
+    responseCode=202;
+    registrations=0;
+    puts("PASS: registration framing, connect failure, short write, early close, malformed HTTP, response timeout");
+  }
+  // A state check returned after 48 ms. The old three-second delay and
+  // five-second connect outlasted the guard before a write could be fetched.
+  {
+    ApcLan b;
+    WebServer server;
+    b.configured_ = b.haveNetworkState_ = b.lastNetworkConnected_ = b.sessionReady_ = true;
+    b.freshRegistration_ = false;
+    clockMs = 10000;
+    b.queue("outlet1", 0);
+    b.handleCommands(server);
+    clockMs += 48;
+    b.lastCallbackMs_ = clockMs;
+    b.acceptObservation(0, 1, 1);
+    assert(b.continuationStatus(clockMs) == 206);
+    clockMs += 299;
+    b.tick();
+    assert(!b.registering_);
+    ++clockMs;
+    b.tick();
+    assert(b.registering_ && !b.registeringFresh_);
+    clockMs += 1500;
+    complete(b, -1);
+    clockMs += 500;
+    b.tick();
+    assert(b.registering_ && !b.registeringFresh_);
+    clockMs += 455;
+    b.handleCommands(server);
+    complete(b, -11); // a fetch beats a late transport error
+    assert(b.deliveries_[0].attempts == 1);
+    clockMs += 658;
+    b.lastCallbackMs_ = clockMs;
+    assert(b.acceptWriteAck(clockMs, 1, 200) == 206);
+    clockMs += 300;
+    step(b);
+    assert(registrations == 3 && !lastFresh);
+    b.handleCommands(server);
+    b.acceptObservation(0, 2, 0);
+    assert(b.deliveries_[0].phase == ApcDelivery::Confirmed);
+    assert(b.deliveries_[0].attempts == 1 && b.values_[0] == 0);
+    registrations = 0;
+  }
+  // Replay two connection failures before the strip has fetched a write.
+  for (int scenario=0; scenario<4; ++scenario) {
+    ApcLan b;
+    WebServer server;
+    b.configured_ = b.haveNetworkState_ = b.lastNetworkConnected_ = b.sessionReady_ = true;
+    b.freshRegistration_ = false;
+    clockMs = 242008;
+    b.queue("outlet1", 0);
+    clockMs += 205;
+    b.handleCommands(server);
+    clockMs += 40;
+    b.lastCallbackMs_ = clockMs;
+    b.acceptObservation(0, 1, 1);
+    auto missBoth = [&] {
+      assert(b.continuationStatus(clockMs) == 206);
+      clockMs += 301;
+      b.tick();
+      clockMs += 1509;
+      complete(b, -1);
+      clockMs += 502;
+      b.tick();
+      clockMs += 1509;
+      complete(b, -1);
+    };
+    missBoth();
+    assert(!b.deliveries_[0].checked && b.deliveries_[0].pending());
+    assert(b.reads_[0].queued && b.reads_[0].generation == 1);
+    assert(!b.deliveries_[0].attempts);
+    b.handleCommands(server);
+    assert(strstr(packet.text,"\"data\":{}"));
+    if (scenario == 3) {
+      clockMs = 242008 + 45000;
+      b.tick();
+      assert(!b.deliveries_[0].pending() && !b.deliveries_[0].attempts);
+      continue;
+    }
+    clockMs += 3000;
+    step(b);
+    assert(!lastFresh && !lastKeepAlive && b.notificationPending_);
+    b.handleCommands(server);
+    assert(strstr(packet.text,"property.json") && b.reads_[0].id == 2);
+    b.acceptObservation(0, 1, 1);  // late result from the first check
+    assert(!b.deliveries_[0].checked && !b.deliveries_[0].attempts);
+    clockMs += 50;
+    b.lastCallbackMs_ = clockMs;
+    b.acceptObservation(0, 2, scenario == 1 ? 0 : 1);
+    if (scenario == 0) {
+      b.handleCommands(server);
+      assert(b.deliveries_[0].attempts == 1);
+      b.acceptWriteAck(clockMs, 1, 200);
+      b.handleCommands(server);
+      b.acceptObservation(0, 3, 0);
+      assert(b.deliveries_[0].phase == ApcDelivery::Confirmed);
+    } else if (scenario == 1) {
+      assert(b.deliveries_[0].phase == ApcDelivery::Confirmed && !b.deliveries_[0].attempts);
+    } else {
+      b.queue("outlet1", 0);
+      missBoth();
+      clockMs += 2180;
+      step(b);
+      assert(!b.deliveries_[0].pending() && !b.deliveries_[0].attempts);
+    }
+    assert(b.deliveries_[0].queuedAt == 242008);
+  }
+  registrations = 0;
+  puts("PASS: two failed connects require a new reading, at most once, within the original lifetime");
   // A lost preflight response must not cause an automatic session
   // replacement followed by a power write, even if the hub sent a duplicate.
   ApcLan lost;
@@ -458,7 +601,7 @@ int main() {
   assert(bridge.nextOperation(clockMs, write) == -1);
   assert(bridge.acceptWriteAck(clockMs, 9, 200) == 206);
   assert(bridge.acceptWriteAck(clockMs, 9, 200) == 200);
-  clockMs += 2999;
+  clockMs += 299;
   step(bridge);
   assert(registrations == beforeAck);
   assert(bridge.nextOperation(clockMs, write) == 4 && !write);
@@ -657,7 +800,26 @@ int main() {
     assert(routine.registeringKeepAlive_ && routine.registering_);
   }
   complete(routine, -11);
-  assert(routine.freshRegistration_ && !routine.notificationPending_);
+  assert(!routine.freshRegistration_ && !routine.notificationPending_);
+  ApcLan overlap;
+  overlap.configured_ = overlap.haveNetworkState_ = overlap.lastNetworkConnected_ = true;
+  overlap.freshRegistration_ = false;
+  overlap.sessionReady_ = overlap.keepAliveDue_ = true;
+  overlap.lastFreshRegisterMs_ = overlap.lastCallbackMs_ = overlap.lastRegisterMs_ = clockMs - 10000;
+  overlap.tick();
+  assert(overlap.registeringKeepAlive_);
+  clockMs += 32;
+  assert(overlap.queue("outlet1", 1));
+  complete(overlap, -11);
+  assert(!overlap.freshRegistration_);
+  const int priorCount = registrations;
+  clockMs += 500;
+  step(overlap);
+  assert(registrations == priorCount + 1 && !lastKeepAlive && !lastFresh);
+  overlap.handleCommands(server);
+  overlap.acceptObservation(0,1,1);
+  assert(overlap.deliveries_[0].phase==ApcDelivery::Confirmed && !overlap.deliveries_[0].attempts);
+  puts("PASS: maintenance timeout cannot delay a concurrent command until re-registration");
   const int beforeQuiet = registrations;
   clockMs += 60000;
   step(routine);

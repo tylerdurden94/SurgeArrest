@@ -30,8 +30,18 @@ control. An up-to-date matching state completes the request without switching.
 Identical pending requests share one deadline. The bridge clears the old
 reading when it sends a write and requires a fresh observation to confirm it.
 
-The bridge allows six seconds from the strip fetching a state check to
-fetching the corresponding write. If this window expires, a write receives
+The strip has six seconds to answer a state check. Once the bridge accepts
+that answer, the strip has six seconds to fetch the corresponding write.
+If the strip does not fetch the next command within 300 ms, the bridge
+sends a notification. A transport failure allows one quick retry.
+
+If both TCP connections fail before a write is fetched, the bridge discards
+the check, waits three seconds and requests a fresh reading. This recovery
+is allowed once per command within the original 45-second deadline. The
+bridge skips the write if the new reading already matches the target.
+It never retries a fetched write.
+
+If a state check or its authorization expires, a write receives
 no acknowledgement within ten seconds, or an acknowledged write cannot be
 confirmed, the bridge cancels remaining work across the strip. Pending
 commands become `unconfirmed`. Commands and refreshes return HTTP 503 for

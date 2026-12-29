@@ -45,6 +45,10 @@ class ApcLan {
   // successful user exchange, then let the mobile-style session go idle.
   static constexpr uint32_t kSessionMs = 30000;
   static constexpr uint32_t kKeepAliveMs = kSessionMs / 3;
+  static constexpr uint32_t kFollowMs = 300;
+  uint8_t notifyFailures_ = 0;
+  uint32_t checkedAt_[6] = {};
+  bool rechecked_[6] = {};
   bool keepAliveDue_ = false;
   bool registeringKeepAlive_ = false;
   bool coolingDown_ = false;

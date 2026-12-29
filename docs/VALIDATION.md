@@ -3,16 +3,21 @@
 ## Current source
 
 The current APC core was tested on a reference PH6U4X32W using a different
-ESP32 wrapper. Three of six startup reads completed. A subsequent explicit
-refresh returned all six authenticated readings. The bridge sent one
-maintenance PUT, expired the session and obtained a fresh reading in a
-new session. A later maintenance PUT timed out. The intermittent loss of
-responses remains under investigation.
+ESP32 wrapper. All six startup reads completed. After session expiry, a
+state check timed out and the bridge cancelled the request with zero
+writes. A separate read confirmed the outlet was still on.
 
-These hardware checks were read-only. Host tests simulate switching three
-loads in both directions, missed responses, late fetches, cancellation,
-cooldown and session expiry. A complete physical installation of this
-standalone build and multi-day reliability remain unverified.
+In a subsequent live cycle the bridge recovered from two failed TCP
+connections, obtained a new state check, and switched one outlet off
+and back on. Each transition had one write, an acknowledgement and a
+matching readback. OFF took 31.8 seconds and ON took 1.4 seconds from
+request to confirmation. An idle maintenance connection later failed.
+Intermittent connection delays and missing responses remain unresolved.
+
+Host tests simulate switching three loads in both directions, repeated
+connection failures, stale responses, cancellation, cooldown and session
+expiry. A complete physical installation of this standalone build and
+multi-day reliability remain unverified.
 
 ## v0.1.0 beta checks completed on October 23, 2026
 

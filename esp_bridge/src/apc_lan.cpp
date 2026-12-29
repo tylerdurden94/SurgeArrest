@@ -1,6 +1,5 @@
 #include "apc_lan.h"
 
-#include <HTTPClient.h>
 #include <Preferences.h>
 #include <WiFi.h>
 #include <cJSON.h>
@@ -137,6 +136,7 @@ bool ApcLan::authorized(WebServer& server) const {
 }
 
 void ApcLan::clearSession() {
+  notifyFailures_ = 0;
   keepAliveDue_ = false;
   // A handshake between the state read and the fetch invalidates that proof.
   // Preserve the original write deadline and never requeue a sent write.
@@ -268,6 +268,7 @@ void ApcLan::handleCommands(WebServer& server) {
   }
   const uint32_t now = millis();
   diagnostics_.fetch(now);
+  notifyFailures_ = 0;
   keepAliveDue_ = false;
   registrationProgress_ = true;
   continuationPending_ = false;
@@ -474,6 +475,7 @@ void ApcLan::acceptObservation(int index, uint32_t cmdId, uint8_t observed) {
   const bool current = read.matches(cmdId, now) &&
     (read.generation == 0 ? !command.pending() :
      read.generation == command.id && command.pending() &&
+     (command.phase != ApcDelivery::Queued || now - read.issuedAt < ApcRead::kRetryMs) &&
      now - command.queuedAt < ApcDelivery::kLifetimeMs);
   if (cmdId && !current) {
     diagnostics_.record(ApcDiagnostics::Ignored, now, index, cmdId, 1);
@@ -491,6 +493,7 @@ void ApcLan::acceptObservation(int index, uint32_t cmdId, uint8_t observed) {
       diagnostics_.record(ApcDiagnostics::AlreadySet, now, index, command.id, observed);
     } else {
       command.checked = true;
+      checkedAt_[index] = now;
       diagnostics_.record(ApcDiagnostics::Checked, now, index, command.id, observed);
     }
   } else if (read.generation) {
@@ -512,16 +515,54 @@ void ApcLan::acceptObservation(int index, uint32_t cmdId, uint8_t observed) {
 }
 
 int ApcLan::sendRegistration(const Registration& job) {
+  // One short HTTP/1.1 request per connection. The callback target is
+  // always this bridge. No outlet command is carried in the notification.
+  char body[128], request[320];
+  const int count = snprintf(body, sizeof(body),
+      "{\"local_reg\":{\"uri\":\"/local_lan\",\"notify\":%d,\"ip\":\"%s\",\"port\":8080}}",
+      job.fresh || job.keepAlive ? 0 : 1, job.local);
+  if (count <= 0 || count >= int(sizeof(body))) return -100;
+  const int bytes = snprintf(request, sizeof(request),
+      "%s /local_reg.json HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n"
+      "Content-Length: %d\r\nConnection: close\r\n\r\n%s",
+      job.fresh ? "POST" : "PUT", job.strip, count, body);
+  if (bytes <= 0 || bytes >= int(sizeof(request))) return -100;
+  IPAddress ip;
+  if (!ip.fromString(job.strip)) return -100;
   WiFiClient client;
-  HTTPClient http;
-  http.setConnectTimeout(5000);
-  http.setTimeout(2500);
-  if (!http.begin(client, "http://" + String(job.strip) + "/local_reg.json")) return -100;
-  http.addHeader("Content-Type", "application/json");
-  const String body = "{\"local_reg\":{\"uri\":\"/local_lan\",\"notify\":" + String(job.fresh || job.keepAlive ? 0 : 1) +
-    ",\"ip\":\"" + String(job.local) + "\",\"port\":8080}}";
-  const int status = job.fresh ? http.POST(body) : http.PUT(body);
-  http.end();
+  const uint32_t start = millis();
+  const uint32_t budget = job.fresh ? 7500 : 2300;
+  if (!client.connect(ip, 80, job.fresh ? 5000 : 1500)) return -1;
+  client.setNoDelay(true);
+  if (client.write(reinterpret_cast<const uint8_t*>(request), bytes) != size_t(bytes)) {
+    client.stop();
+    return -3;
+  }
+  // Drain the headers, cap their size and use one deadline for the whole
+  // exchange. A trickle of bytes cannot extend the worker's response wait.
+  char prefix[13] = {};
+  uint32_t tail = 0;
+  int status = -11;
+  for (size_t n = 0; n < 2048 && millis() - start < budget;) {
+    if (!client.available()) {
+      if (!client.connected()) { status = -5; break; }
+      delay(1);
+      continue;
+    }
+    const int c = client.read();
+    if (c < 0) { status = -5; break; }
+    if (n < sizeof(prefix)) prefix[n] = char(c);
+    ++n;
+    tail = (tail << 8) | uint8_t(c);
+    if (tail != 0x0d0a0d0a) continue;
+    status = -7;
+    if ((!memcmp(prefix, "HTTP/1.1 ", 9) || !memcmp(prefix, "HTTP/1.0 ", 9)) &&
+        prefix[9] >= '1' && prefix[9] <= '5' && prefix[10] >= '0' && prefix[10] <= '9' &&
+        prefix[11] >= '0' && prefix[11] <= '9' && (prefix[12] == ' ' || prefix[12] == '\r'))
+      status = (prefix[9]-'0') * 100 + (prefix[10]-'0') * 10 + prefix[11]-'0';
+    break;
+  }
+  client.stop();
   return status;
 }
 
@@ -591,16 +632,39 @@ void ApcLan::pollRegistration() {
   if (discardResult_) return;
   lastRegisterMs_ = now;
   if (registeringFresh_) lastFreshRegisterMs_ = now;
+  const bool bothConnectsFailed = notifyFailures_ == 1 && lastRegisterStatus_ == -1 && status == -1;
   lastRegisterStatus_ = status;
   // A fetch or signed response supersedes the transport result. A bare
   // handshake still needs a notification and does not count as a fetch.
   if (registrationProgress_ || (registeringFresh_ && sessionReady_)) return;
   if (status != 202) lastError_ = "registration failed: " + String(status);
   if (registeringKeepAlive_) {
-    // A maintenance PUT never requests a fetch or starts the fetch timeout.
-    if (status != 202) freshRegistration_ = true;
+    // Maintenance is advisory. A failed idle PUT must not block new work
+    // behind the 30 s re-registration limit while a session is still valid.
+    if (status < 0) notifyFailures_ = 1;
+    if (status >= 400) freshRegistration_ = true;
     return;
   }
+  if (!registeringFresh_ && status < 0) {
+    if (notifyFailures_ < 2) ++notifyFailures_;
+    // No TCP connection on either attempt, hence neither PUT reached the
+    // strip. A fetch resets notifyFailures_ and supersedes this result.
+    // Discard the old authorization before waiting for the link to recover.
+    if (bothConnectsFailed && sessionReady_ && !freshRegistration_) {
+      bool write;
+      const int i = nextOperation(now, write);
+      if (i >= 0 && write && !rechecked_[i] && !deliveries_[i].attempts &&
+          now - deliveries_[i].queuedAt < ApcDelivery::kLifetimeMs - 3000) {
+        rechecked_[i] = true;
+        deliveries_[i].checked = false;
+        reads_[i].request(deliveries_[i].queuedAt, deliveries_[i].id);
+        notifyFailures_ = 0;
+        deferTraffic(3000);
+      }
+    }
+    return;
+  }
+  notifyFailures_ = 0;
   if (status >= 400) freshRegistration_ = true;
   if (!registeringFresh_ && status == 202) {
     notificationPending_ = true;
@@ -632,7 +696,7 @@ int ApcLan::nextOperation(uint32_t now, bool& write) const {
   write = command.checked;
   // A command callback can run just before tick(). Never switch using a
   // state check which has already run out of time (Dec 22, request 21).
-  if (write) return now - check.issuedAt < ApcRead::kRetryMs ? firstWrite : -1;
+  if (write) return now - checkedAt_[firstWrite] < ApcRead::kRetryMs ? firstWrite : -1;
   return check.queued && check.generation == command.id && check.withinLifetime(now) &&
     check.attempts < ApcRead::kMaxAttempts ? firstWrite : -1;
 }
@@ -655,6 +719,7 @@ void ApcLan::refreshStates() {
 void ApcLan::stopBatch(uint32_t now, int failed) {
   // After a missing response, do not open a new session and continue
   // switching other loads in a partially completed routine.
+  const bool hadCheck = deliveries_[failed].checked;
   invalidateRegistration();
   for (int i = 0; i < 6; ++i) {
     auto& command = deliveries_[i];
@@ -668,7 +733,7 @@ void ApcLan::stopBatch(uint32_t now, int failed) {
     reads_[i].finish();
   }
   lastError_ = String(kNames[failed]) + " request " + String(deliveries_[failed].id) +
-    (!deliveries_[failed].attempts ? " state check timed out" :
+    (!deliveries_[failed].attempts ? (hadCheck ? " write not fetched" : " state check timed out") :
      deliveries_[failed].acknowledged ? " readback failed" : " acknowledgement missing");
   failedAt_ = now;
   coolingDown_ = true;
@@ -715,7 +780,7 @@ void ApcLan::tick() {
   for (int i = 0; i < 6; ++i) {
     const auto prior = deliveries_[i].phase;
     if (prior == ApcDelivery::Queued && deliveries_[i].checked &&
-        now - reads_[i].issuedAt >= ApcRead::kRetryMs) {
+        now - checkedAt_[i] >= ApcRead::kRetryMs) {
       stopBatch(now, i);
       return;
     }
@@ -759,7 +824,8 @@ void ApcLan::tick() {
   // Deadlines and callbacks keep running during slow or failed I/O.
   if (!networkConnected || registering_) return;
   bool write;
-  if (nextOperation(now, write) < 0) {
+  const int operation = nextOperation(now, write);
+  if (operation < 0) {
     if (!keepAliveDue_ || !sessionReady_ || freshRegistration_ || notificationPending_ ||
         now - lastCallbackMs_ < kKeepAliveMs || now - lastRegisterMs_ < kKeepAliveMs) return;
     for (int i = 0; i < 6; ++i)
@@ -769,21 +835,28 @@ void ApcLan::tick() {
     return;
   }
   // Let the strip follow a continuation before another registration.
-  if (continuationPending_ && now - continuationAt_ < 3000) return;
-  continuationPending_ = false;
+  if (continuationPending_ && now - continuationAt_ < kFollowMs) return;
   // Registration acceptance and a key exchange do not mean that the strip
   // fetched work. Wait for the fetch before notifying again or re-keying.
   if (notificationPending_) {
-    if (now - notificationAt_ < 5000) return;
+    if (write || now - notificationAt_ < 5000) return;
     notificationPending_ = false;
     freshRegistration_ = true;
     notifyDue_ = true;
   }
   const uint32_t sinceRegister = now - lastRegisterMs_;
   const uint32_t sinceCallback = now - lastCallbackMs_;
-  const uint32_t interval = notifyDue_ && (lastRegisterStatus_ == 202 || registrationProgress_) ? 500 : 10000;
+  // A failed pickup notification may be retried once on a new connection
+  // only while work is still pending. Any fetch consumes the notification.
+  const bool rechecking = !write && rechecked_[operation] && !notifyFailures_ &&
+    deliveries_[operation].phase == ApcDelivery::Queued;
+  const bool retryPickup = (notifyFailures_ == 1 || rechecking) && sessionReady_ && !freshRegistration_;
+  const uint32_t interval = retryPickup ? 500 :
+    continuationPending_ ? kFollowMs :
+    notifyDue_ && (lastRegisterStatus_ == 202 || registrationProgress_) ? 500 : 10000;
   if (lastRegisterMs_ && sinceRegister < interval) return;
-  if (sessionReady_ && sinceCallback < 500) return;
+  if (sessionReady_ && sinceCallback < (continuationPending_ ? kFollowMs : 500)) return;
+  continuationPending_ = false;
   // A handshake is distinct from a completed command exchange. Space fresh
   // registrations even when the strip keeps handshaking without fetching.
   const bool canRekey = !lastFreshRegisterMs_ || now - lastFreshRegisterMs_ >= 30000;
@@ -810,6 +883,7 @@ bool ApcLan::queue(const String& name, uint8_t value) {
   // A replacement must not race an earlier actuation still waiting for its ACK.
   if (deliveries_[index].waitingForAck(millis())) deferTraffic(ApcDelivery::kAckTimeoutMs);
   deliveries_[index].queue(nextRequestId_++, value, millis());
+  rechecked_[index] = false;
   diagnostics_.record(ApcDiagnostics::Queued, millis(), index, deliveries_[index].id, value);
   reads_[index] = ApcRead();
   requestRead(index, deliveries_[index].id);

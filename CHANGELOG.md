@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Shorten the wait for a follow-up fetch to 300 ms. Retry a failed
+  notification once. If both connections fail before a write is fetched,
+  require a fresh state check within the original command deadline.
+- Keep a failed maintenance connection from delaying a pending request
+  until the next session.
 - Run LAN registration in a separate task so slow requests no longer block
   the strip's callbacks or the hub API.
 - Check the current state before switching. Merge duplicate requests, skip
